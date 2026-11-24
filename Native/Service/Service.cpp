@@ -6,6 +6,8 @@
 #include <processthreadsapi.h>
 #include <shlobj.h>
 #include <sddl.h>
+#include <evntrace.h>
+#include <evntcons.h>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -23,6 +25,10 @@
 #pragma comment(lib, "Userenv.lib")
 
 namespace {
+constexpr DWORD kBackgroundPriority = BELOW_NORMAL_PRIORITY_CLASS;
+constexpr wchar_t kProcessTraceSession[] = L"EnergyStar.ProcessTrace";
+const GUID kProcessProviderGuid = { 0x22FB2CD6, 0x0E7B, 0x422B, { 0xA0, 0xC7, 0x2F, 0xAD, 0x1F, 0xD0, 0xE7, 0x16 } };
+
 SERVICE_STATUS_HANDLE g_statusHandle{};
 SERVICE_STATUS g_status{};
 HANDLE g_stopEvent{};
@@ -30,6 +36,9 @@ std::mutex g_lock;
 std::mutex g_logLock;
 PipeMessage g_config;
 HANDLE g_foregroundEvent{};
+HANDLE g_processEvent{};
+TRACEHANDLE g_traceSession{};
+HANDLE g_traceThread{};
 struct ManagedProcess {
     DWORD priority{};
     FILETIME created{};
@@ -226,7 +235,7 @@ void Throttle(DWORD pid) {
     state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
     state.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
     BOOL qosApplied = SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state));
-    BOOL priorityApplied = SetPriorityClass(process, IDLE_PRIORITY_CLASS);
+    BOOL priorityApplied = SetPriorityClass(process, kBackgroundPriority);
     DWORD prioErr = priorityApplied ? 0 : GetLastError();
     if (priorityApplied || qosApplied) {
         g_managed[pid] = ManagedProcess{ original, created, priorityApplied != FALSE, qosApplied != FALSE };
@@ -520,6 +529,75 @@ DWORD WINAPI PipeThread(void*) {
     return 0;
 }
 
+void WINAPI ProcessTraceEvent(PEVENT_RECORD eventRecord) {
+    if (eventRecord && eventRecord->EventHeader.EventDescriptor.Id == 1 && g_processEvent) {
+        SetEvent(g_processEvent);
+    }
+}
+
+DWORD WINAPI ProcessTraceThread(void*) {
+    EVENT_TRACE_LOGFILEW logFile{};
+    logFile.LoggerName = const_cast<LPWSTR>(kProcessTraceSession);
+    logFile.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    logFile.EventRecordCallback = ProcessTraceEvent;
+    TRACEHANDLE trace = OpenTraceW(&logFile);
+    if (trace == INVALID_PROCESSTRACE_HANDLE) return 1;
+    ProcessTrace(&trace, 1, nullptr, nullptr);
+    CloseTrace(trace);
+    return 0;
+}
+
+EVENT_TRACE_PROPERTIES* InitProcessTraceProperties(std::vector<BYTE>& buffer) {
+    ZeroMemory(buffer.data(), buffer.size());
+    auto* properties = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(buffer.data());
+    properties->Wnode.BufferSize = static_cast<ULONG>(buffer.size());
+    properties->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    properties->Wnode.ClientContext = 1;
+    properties->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    properties->LoggerNameOffset = static_cast<ULONG>(sizeof(EVENT_TRACE_PROPERTIES));
+    properties->BufferSize = 64;
+    properties->MinimumBuffers = 4;
+    properties->MaximumBuffers = 16;
+    properties->FlushTimer = 1;
+    return properties;
+}
+
+void StopProcessTrace() {
+    if (g_traceSession) {
+        std::vector<BYTE> buffer(sizeof(EVENT_TRACE_PROPERTIES) + sizeof(kProcessTraceSession));
+        auto* properties = InitProcessTraceProperties(buffer);
+        ControlTraceW(g_traceSession, kProcessTraceSession, properties, EVENT_TRACE_CONTROL_STOP);
+        g_traceSession = 0;
+    }
+    if (g_traceThread) {
+        WaitForSingleObject(g_traceThread, 2000);
+        CloseHandle(g_traceThread);
+        g_traceThread = nullptr;
+    }
+}
+
+bool StartProcessTrace() {
+    std::vector<BYTE> buffer(sizeof(EVENT_TRACE_PROPERTIES) + sizeof(kProcessTraceSession));
+    auto* properties = InitProcessTraceProperties(buffer);
+    ControlTraceW(0, kProcessTraceSession, properties, EVENT_TRACE_CONTROL_STOP);
+    properties = InitProcessTraceProperties(buffer);
+
+    TRACEHANDLE session = 0;
+    if (StartTraceW(&session, kProcessTraceSession, properties) != ERROR_SUCCESS) return false;
+    g_traceSession = session;
+    if (EnableTraceEx2(session, &kProcessProviderGuid, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+            TRACE_LEVEL_INFORMATION, 0x10, 0, 0, nullptr) != ERROR_SUCCESS) {
+        StopProcessTrace();
+        return false;
+    }
+    g_traceThread = CreateThread(nullptr, 0, ProcessTraceThread, nullptr, 0, nullptr);
+    if (!g_traceThread) {
+        StopProcessTrace();
+        return false;
+    }
+    return true;
+}
+
 bool AgentRunning(DWORD sessionId) {
     const std::wstring mutexName = L"Global\\EnergyStar.Agent." + std::to_wstring(sessionId);
     HANDLE mutex = OpenMutexW(SYNCHRONIZE, FALSE, mutexName.c_str());
@@ -575,6 +653,7 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
     SetServiceStatus(g_statusHandle, &g_status);
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_foregroundEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_processEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_jobObject = CreateJobObjectW(nullptr, nullptr);
     if (g_jobObject) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limitInfo{};
@@ -599,12 +678,19 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
     } catch (...) {
     }
     HANDLE pipeThread = CreateThread(nullptr, 0, PipeThread, nullptr, 0, nullptr);
+    try {
+        if (!StartProcessTrace()) {
+            Log(L"WARN", L"Process-start tracing unavailable; using 5s scan.");
+        }
+    } catch (...) {
+    }
     g_status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
     g_status.dwCurrentState = SERVICE_RUNNING; SetServiceStatus(g_statusHandle, &g_status);
-    HANDLE events[] = { g_stopEvent, g_foregroundEvent };
+    HANDLE events[] = { g_stopEvent, g_foregroundEvent, g_processEvent };
+    const DWORD eventCount = g_processEvent ? 3 : 2;
     DWORD waitResult;
     do {
-        waitResult = WaitForMultipleObjects(2, events, FALSE, 500);
+        waitResult = WaitForMultipleObjects(eventCount, events, FALSE, 5000);
         try {
             LaunchAgents();
         } catch (...) {
@@ -645,10 +731,15 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
     }
     for (auto& item : g_agents) { TerminateProcess(item.second, 0); CloseHandle(item.second); }
     g_agents.clear();
+    try {
+        StopProcessTrace();
+    } catch (...) {
+    }
     if (pipeThread) { WaitForSingleObject(pipeThread, 2000); CloseHandle(pipeThread); }
     if (g_jobObject) { CloseHandle(g_jobObject); g_jobObject = nullptr; }
     CloseHandle(g_stopEvent);
     CloseHandle(g_foregroundEvent);
+    if (g_processEvent) { CloseHandle(g_processEvent); g_processEvent = nullptr; }
     g_status.dwCurrentState = SERVICE_STOPPED; SetServiceStatus(g_statusHandle, &g_status);
 }
 

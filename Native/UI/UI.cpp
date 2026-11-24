@@ -396,7 +396,7 @@ void RefreshList(HWND page) {
 const wchar_t kHelpText[] =
     L"EnergyStar Quick Start & User Guide\r\n\r\n"
     L"1. HOW ENERGYSTAR WORKS\r\n"
-    L"EnergyStar keeps your system running cool, extends laptop battery life, and boosts foreground app smoothness and desktop responsiveness. It applies Windows EcoQoS (Efficiency Mode) and idle process priority to background applications while automatically granting full CPU performance and high priority to your active foreground window and its child processes.\r\n\r\n"
+    L"EnergyStar keeps your system running cool, extends laptop battery life, and boosts foreground app smoothness and desktop responsiveness. It applies Windows EcoQoS (Efficiency Mode) and below-normal process priority to background applications while automatically granting full CPU performance and normal priority to your active foreground window and its child processes.\r\n\r\n"
     L"2. POWER MODES (Power Tab)\r\n"
     L"• Auto - battery only:\r\n"
     L"  Recommended for laptops. Power throttling only activates when your device is running on battery. When connected to AC power, applications run unrestricted. Disabled on desktop systems without battery.\r\n"

@@ -42,7 +42,7 @@ Service image path is `"<exe>" --service`. Do not split into separate executable
 
 ## Architecture notes
 
-- `Native/Service/Service.cpp`: service main loop ticks every 500 ms. It throttles processes in active WTS sessions via EcoQoS + `IDLE_PRIORITY_CLASS`, except the foreground process and its descendants, user whitelist, and a hardcoded bypass list. Process identity is PID + creation time; preserve this check to avoid restoring a recycled PID.
+- `Native/Service/Service.cpp`: service main loop uses an ETW `Microsoft-Windows-Kernel-Process` process-start wake plus a 5 s fallback scan. It throttles processes in active WTS sessions via EcoQoS + `BELOW_NORMAL_PRIORITY_CLASS`, except the foreground process and its descendants, user whitelist, and a hardcoded bypass list. Process identity is PID + creation time; preserve this check to avoid restoring a recycled PID.
 - `Native/Agent/Agent.cpp`: service launches one agent per active session with `WTSQueryUserToken` + `CreateProcessAsUser`, assigned to a kill-on-close job object. Duplicate-instance detection uses mutex `Global\EnergyStar.Agent.<sessionId>`; the service uses the same name to detect a live agent. Renaming one side breaks agent liveness.
 - `Native/Shared/Protocol.h`: named pipe `\\.\pipe\EnergyStar.Control`.
   - `Status` and `Foreground` requests/responses use only `kHeaderSize`; `Configure` uses the full `PipeMessage`.

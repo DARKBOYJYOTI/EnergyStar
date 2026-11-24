@@ -24,7 +24,7 @@
 
 ## Overview
 
-EnergyStar keeps your system running cool, extends laptop battery life, and boosts foreground app smoothness and desktop responsiveness by applying Windows EcoQoS (Efficiency Mode) and idle priority to background applications. When you switch between windows, your active application and its child processes automatically receive full CPU performance.
+EnergyStar keeps your system running cool, extends laptop battery life, and boosts foreground app smoothness and desktop responsiveness by applying Windows EcoQoS (Efficiency Mode) and below-normal priority to background applications. When you switch between windows, your active application and its child processes automatically receive full CPU performance.
 
 <p align="center">
   <img src="Assets/ui.png" alt="EnergyStar Interface" width="320">
