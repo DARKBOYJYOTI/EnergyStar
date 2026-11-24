@@ -25,7 +25,8 @@
 #pragma comment(lib, "Userenv.lib")
 
 namespace {
-constexpr DWORD kBackgroundPriority = BELOW_NORMAL_PRIORITY_CLASS;
+constexpr DWORD kEfficiencyPriority = IDLE_PRIORITY_CLASS;
+constexpr DWORD kSafeBackgroundPriority = BELOW_NORMAL_PRIORITY_CLASS;
 constexpr wchar_t kProcessTraceSession[] = L"EnergyStar.ProcessTrace";
 const GUID kProcessProviderGuid = { 0x22FB2CD6, 0x0E7B, 0x422B, { 0xA0, 0xC7, 0x2F, 0xAD, 0x1F, 0xD0, 0xE7, 0x16 } };
 
@@ -176,6 +177,25 @@ bool IsExcluded(DWORD pid) {
     return excluded;
 }
 
+bool PreferBelowNormalPriority(HANDLE process) {
+    wchar_t image[MAX_PATH]{};
+    DWORD size = MAX_PATH;
+    if (!QueryFullProcessImageNameW(process, 0, image, &size)) return false;
+    const wchar_t* name = wcsrchr(image, L'\\');
+    name = name ? name + 1 : image;
+    static const wchar_t* critical[] = {
+        L"RuntimeBroker.exe", L"taskhostw.exe", L"ShellHost.exe", L"TextInputHost.exe",
+        L"dllhost.exe", L"audiodg.exe", L"RtkAudUService64.exe",
+        L"Nahimic3.exe", L"NahimicAPO4Volume.exe", L"NahimicNotifSys.exe",
+        L"NahimicSvc32.exe", L"NahimicSvc64.exe",
+        L"igfxEM.exe", L"IGCC.exe", L"IGCCTray.exe"
+    };
+    for (auto item : critical) {
+        if (_wcsicmp(name, item) == 0) return true;
+    }
+    return false;
+}
+
 void Restore(DWORD pid, bool logRestore = true, bool boost = false) {
     auto it = g_managed.find(pid);
     if (it == g_managed.end()) return;
@@ -235,7 +255,8 @@ void Throttle(DWORD pid) {
     state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
     state.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
     BOOL qosApplied = SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state));
-    BOOL priorityApplied = SetPriorityClass(process, kBackgroundPriority);
+    const DWORD backgroundPriority = PreferBelowNormalPriority(process) ? kSafeBackgroundPriority : kEfficiencyPriority;
+    BOOL priorityApplied = SetPriorityClass(process, backgroundPriority);
     DWORD prioErr = priorityApplied ? 0 : GetLastError();
     if (priorityApplied || qosApplied) {
         g_managed[pid] = ManagedProcess{ original, created, priorityApplied != FALSE, qosApplied != FALSE };
@@ -492,14 +513,16 @@ DWORD WINAPI PipeThread(void*) {
                                 if (it != g_foregroundPids.end()) prevPid = it->second;
                                 g_foregroundPids[processSession] = request.foregroundPid;
                             }
-                            SetEvent(g_foregroundEvent);
-                            if (IsLoggingEnabled()) {
-                                try {
-                                    if (prevPid != 0 && prevPid != request.foregroundPid) {
-                                        Log(L"INFO", L"Foreground changed: throttling " + GetProcessName(prevPid) + L" (PID " + std::to_wstring(prevPid) + L").");
+                            if (prevPid != request.foregroundPid) {
+                                SetEvent(g_foregroundEvent);
+                                if (IsLoggingEnabled()) {
+                                    try {
+                                        if (prevPid != 0) {
+                                            Log(L"INFO", L"Foreground changed: throttling " + GetProcessName(prevPid) + L" (PID " + std::to_wstring(prevPid) + L").");
+                                        }
+                                        Log(L"INFO", L"Foreground: boosting " + GetProcessName(request.foregroundPid) + L" (PID " + std::to_wstring(request.foregroundPid) + L").");
+                                    } catch (...) {
                                     }
-                                    Log(L"INFO", L"Foreground: boosting " + GetProcessName(request.foregroundPid) + L" (PID " + std::to_wstring(request.foregroundPid) + L").");
-                                } catch (...) {
                                 }
                             }
                         }
@@ -576,17 +599,48 @@ void StopProcessTrace() {
     }
 }
 
+bool EnableSystemProfilePrivilege() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return false;
+    LUID luid{};
+    bool ok = LookupPrivilegeValueW(nullptr, SE_SYSTEM_PROFILE_NAME, &luid) != FALSE;
+    if (ok) {
+        TOKEN_PRIVILEGES privileges{};
+        privileges.PrivilegeCount = 1;
+        privileges.Privileges[0].Luid = luid;
+        privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        SetLastError(ERROR_SUCCESS);
+        ok = AdjustTokenPrivileges(token, FALSE, &privileges, 0, nullptr, nullptr) != FALSE &&
+            GetLastError() == ERROR_SUCCESS;
+    }
+    CloseHandle(token);
+    return ok;
+}
+
 bool StartProcessTrace() {
+    EnableSystemProfilePrivilege();
     std::vector<BYTE> buffer(sizeof(EVENT_TRACE_PROPERTIES) + sizeof(kProcessTraceSession));
     auto* properties = InitProcessTraceProperties(buffer);
     ControlTraceW(0, kProcessTraceSession, properties, EVENT_TRACE_CONTROL_STOP);
     properties = InitProcessTraceProperties(buffer);
 
     TRACEHANDLE session = 0;
-    if (StartTraceW(&session, kProcessTraceSession, properties) != ERROR_SUCCESS) return false;
+    const ULONG startStatus = StartTraceW(&session, kProcessTraceSession, properties);
+    if (startStatus != ERROR_SUCCESS) {
+        try {
+            Log(L"WARN", L"StartTrace failed: " + std::to_wstring(startStatus));
+        } catch (...) {
+        }
+        return false;
+    }
     g_traceSession = session;
-    if (EnableTraceEx2(session, &kProcessProviderGuid, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-            TRACE_LEVEL_INFORMATION, 0x10, 0, 0, nullptr) != ERROR_SUCCESS) {
+    const ULONG enableStatus = EnableTraceEx2(session, &kProcessProviderGuid, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+        TRACE_LEVEL_INFORMATION, 0x10, 0, 0, nullptr);
+    if (enableStatus != ERROR_SUCCESS) {
+        try {
+            Log(L"WARN", L"EnableTraceEx2 failed: " + std::to_wstring(enableStatus));
+        } catch (...) {
+        }
         StopProcessTrace();
         return false;
     }
