@@ -53,6 +53,7 @@ std::atomic<DWORD> g_managedCount{};
 std::atomic<bool> g_configChanged{};
 std::wstring g_dataDir;
 std::unordered_map<DWORD, DWORD> g_foregroundPids;
+std::unordered_map<DWORD, DWORD> g_previousForegroundPids;
 bool g_scanLogged = false;
 
 std::wstring GetProcessName(DWORD pid) {
@@ -90,8 +91,8 @@ bool IsLoggingEnabled() {
     return g_config.logging != 0;
 }
 
-void Log(const wchar_t* level, const std::wstring& text) {
-    {
+void Log(const wchar_t* level, const std::wstring& text, bool force = false) {
+    if (!force) {
         std::lock_guard guard(g_lock);
         if (!g_config.logging) return;
     }
@@ -281,6 +282,30 @@ void Throttle(DWORD pid) {
     CloseHandle(process);
 }
 
+void Boost(DWORD pid) {
+    if (!pid) return;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, FALSE, pid);
+    if (!process) return;
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    state.StateMask = 0;
+    BOOL qosOff = SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state));
+    BOOL priorityOk = TRUE;
+    DWORD priority = GetPriorityClass(process);
+    if (priority == IDLE_PRIORITY_CLASS || priority == BELOW_NORMAL_PRIORITY_CLASS) {
+        priorityOk = SetPriorityClass(process, NORMAL_PRIORITY_CLASS);
+    }
+    CloseHandle(process);
+    if (qosOff && priorityOk) {
+        auto it = g_managed.find(pid);
+        if (it != g_managed.end()) {
+            g_managed.erase(it);
+            g_managedCount = static_cast<DWORD>(g_managed.size());
+        }
+    }
+}
+
 std::unordered_map<DWORD, std::vector<DWORD>> GetProcessTree() {
     std::unordered_map<DWORD, std::vector<DWORD>> children;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -399,6 +424,39 @@ void ScanProcesses() {
     }
 }
 
+void ApplyForegroundChanges() {
+    std::unordered_map<DWORD, DWORD> previous;
+    {
+        std::lock_guard guard(g_lock);
+        previous.swap(g_previousForegroundPids);
+    }
+    if (previous.empty()) return;
+
+    auto tree = GetProcessTree();
+    for (const auto& [session, prevPid] : previous) {
+        DWORD currentPid = 0;
+        {
+            std::lock_guard guard(g_lock);
+            auto it = g_foregroundPids.find(session);
+            if (it != g_foregroundPids.end()) currentPid = it->second;
+        }
+        if (!currentPid || !IsSessionActive(session) || !AgentRunning(session)) continue;
+
+        std::unordered_set<DWORD> currentTree;
+        currentTree.insert(currentPid);
+        for (DWORD child : GetDescendants(currentPid, tree)) currentTree.insert(child);
+        for (DWORD pid : currentTree) Boost(pid);
+
+        if (!prevPid || prevPid == currentPid) continue;
+        std::unordered_set<DWORD> previousTree;
+        previousTree.insert(prevPid);
+        for (DWORD child : GetDescendants(prevPid, tree)) previousTree.insert(child);
+        for (DWORD pid : previousTree) {
+            if (!currentTree.contains(pid)) Throttle(pid);
+        }
+    }
+}
+
 bool HasSystemBattery() {
     SYSTEM_POWER_STATUS power{};
     if (GetSystemPowerStatus(&power)) {
@@ -512,6 +570,7 @@ DWORD WINAPI PipeThread(void*) {
                                 auto it = g_foregroundPids.find(processSession);
                                 if (it != g_foregroundPids.end()) prevPid = it->second;
                                 g_foregroundPids[processSession] = request.foregroundPid;
+                                g_previousForegroundPids[processSession] = prevPid;
                             }
                             if (prevPid != request.foregroundPid) {
                                 SetEvent(g_foregroundEvent);
@@ -628,7 +687,7 @@ bool StartProcessTrace() {
     const ULONG startStatus = StartTraceW(&session, kProcessTraceSession, properties);
     if (startStatus != ERROR_SUCCESS) {
         try {
-            Log(L"WARN", L"StartTrace failed: " + std::to_wstring(startStatus));
+            Log(L"WARN", L"StartTrace failed: " + std::to_wstring(startStatus), true);
         } catch (...) {
         }
         return false;
@@ -638,7 +697,7 @@ bool StartProcessTrace() {
         TRACE_LEVEL_INFORMATION, 0x10, 0, 0, nullptr);
     if (enableStatus != ERROR_SUCCESS) {
         try {
-            Log(L"WARN", L"EnableTraceEx2 failed: " + std::to_wstring(enableStatus));
+            Log(L"WARN", L"EnableTraceEx2 failed: " + std::to_wstring(enableStatus), true);
         } catch (...) {
         }
         StopProcessTrace();
@@ -745,6 +804,7 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
     DWORD waitResult;
     do {
         waitResult = WaitForMultipleObjects(eventCount, events, FALSE, 5000);
+        const bool foregroundEvent = waitResult == WAIT_OBJECT_0 + 1;
         try {
             LaunchAgents();
         } catch (...) {
@@ -764,11 +824,19 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
         }
         if (enabled) {
             try {
-                ScanProcesses();
+                if (foregroundEvent) {
+                    ApplyForegroundChanges();
+                } else {
+                    ScanProcesses();
+                }
             } catch (...) {
             }
         } else {
             g_scanLogged = false;
+            {
+                std::lock_guard guard(g_lock);
+                g_previousForegroundPids.clear();
+            }
             try {
                 std::vector<DWORD> pids;
                 for (auto& item : g_managed) pids.push_back(item.first);
