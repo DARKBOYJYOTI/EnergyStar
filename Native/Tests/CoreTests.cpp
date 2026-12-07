@@ -79,36 +79,77 @@ void TestConfigParsingAndFormatting() {
 
     PowerMode mode = PowerMode::Off;
     DWORD logging = 1;
+    DWORD startupGrace = 0;
+    DWORD throttleDelay = 0;
 
-    // Laptop with UTF-8 BOM and CRLF
-    const std::string bomCrlf = "\xEF\xBB\xBFmode=auto\r\nlog=on\r\n";
-    ParseConfigText(bomCrlf, true, mode, logging);
+    // Laptop with UTF-8 BOM, CRLF, and custom timings
+    const std::string bomCrlf = "\xEF\xBB\xBFmode=auto\r\nlog=on\r\nstartup_grace=12\r\nthrottle_delay=15\r\n";
+    ParseConfigText(bomCrlf, true, mode, logging, startupGrace, throttleDelay);
     EXPECT(mode == PowerMode::Automatic);
     EXPECT(logging == 1);
+    EXPECT(startupGrace == 12);
+    EXPECT(throttleDelay == 15);
 
-    // Desktop coerces Automatic -> AlwaysOn
-    ParseConfigText(bomCrlf, false, mode, logging);
+    // Desktop coerces Automatic -> AlwaysOn and clamps timings > kMaxTimingSec
+    ParseConfigText("mode=auto\nlog=on\nstartup_grace=999\nthrottle_delay=0\n", false, mode, logging, startupGrace, throttleDelay);
     EXPECT(mode == PowerMode::AlwaysOn);
     EXPECT(logging == 1);
+    EXPECT(startupGrace == kMaxTimingSec);
+    EXPECT(throttleDelay == 0);
 
-    // Desktop allows Off
-    ParseConfigText("mode=off\nlog=off\n", false, mode, logging);
+    // Desktop allows Off and preserves defaults (7 sec) when timing keys are absent (legacy config)
+    ParseConfigText("mode=off\nlog=off\n", false, mode, logging, startupGrace, throttleDelay);
     EXPECT(mode == PowerMode::Off);
     EXPECT(logging == 0);
+    EXPECT(startupGrace == kDefaultStartupGraceSec);
+    EXPECT(throttleDelay == kDefaultThrottleDelaySec);
 
     // Empty config defaults
-    ParseConfigText("", true, mode, logging);
+    ParseConfigText("", true, mode, logging, startupGrace, throttleDelay);
     EXPECT(mode == PowerMode::Automatic);
     EXPECT(logging == 0);
+    EXPECT(startupGrace == 7);
+    EXPECT(throttleDelay == 7);
 
-    ParseConfigText("", false, mode, logging);
+    ParseConfigText("", false, mode, logging, startupGrace, throttleDelay);
     EXPECT(mode == PowerMode::AlwaysOn);
     EXPECT(logging == 0);
+    EXPECT(startupGrace == 7);
+    EXPECT(throttleDelay == 7);
 
-    // Formatting coerces Automatic -> AlwaysOn on desktop
-    EXPECT(FormatConfigText(PowerMode::Automatic, 0, false) == "mode=always\nlog=off\n");
-    EXPECT(FormatConfigText(PowerMode::Automatic, 1, true) == "mode=auto\nlog=on\n");
-    EXPECT(FormatConfigText(PowerMode::Off, 0, true) == "mode=off\nlog=off\n");
+    // Formatting coerces Automatic -> AlwaysOn on desktop and clamps timing values
+    EXPECT(FormatConfigText(PowerMode::Automatic, 0, false, 7, 7) == "mode=always\nlog=off\nstartup_grace=7\nthrottle_delay=7\n");
+    EXPECT(FormatConfigText(PowerMode::Automatic, 1, true, 0, 99) == "mode=auto\nlog=on\nstartup_grace=0\nthrottle_delay=60\n");
+    EXPECT(FormatConfigText(PowerMode::Off, 0, true, 10, 5) == "mode=off\nlog=off\nstartup_grace=10\nthrottle_delay=5\n");
+}
+
+void TestStartupGraceAndBackgroundDelay() {
+    using namespace energystar::core;
+
+    constexpr ULONGLONG kOneSec100ns = 10000000ULL;
+    const ULONGLONG created = 1000ULL * kOneSec100ns;
+
+    // 0 sec grace = never in grace
+    EXPECT(!IsWithinStartupGrace(created, created, 0));
+    EXPECT(!IsWithinStartupGrace(created, created + kOneSec100ns, 0));
+
+    // 7 sec startup grace
+    EXPECT(IsWithinStartupGrace(created, created, 7));
+    EXPECT(IsWithinStartupGrace(created, created + 6ULL * kOneSec100ns, 7));
+    EXPECT(IsWithinStartupGrace(created, created + 7ULL * kOneSec100ns - 1, 7));
+    EXPECT(!IsWithinStartupGrace(created, created + 7ULL * kOneSec100ns, 7));
+    EXPECT(!IsWithinStartupGrace(created, created + 15ULL * kOneSec100ns, 7));
+
+    // Clock skew (now < created) safely stays in grace
+    EXPECT(IsWithinStartupGrace(created, created - kOneSec100ns, 7));
+
+    // Background throttle delay (ms)
+    EXPECT(IsBackgroundDelayElapsed(5000, 5000, 0));
+    EXPECT(IsBackgroundDelayElapsed(0, 5000, 7));
+    EXPECT(!IsBackgroundDelayElapsed(5000, 5000, 7));
+    EXPECT(!IsBackgroundDelayElapsed(5000, 11999, 7));
+    EXPECT(IsBackgroundDelayElapsed(5000, 12000, 7));
+    EXPECT(IsBackgroundDelayElapsed(5000, 20000, 7));
 }
 
 void TestWhitelistParsingValidationAndDedup() {
@@ -264,6 +305,7 @@ void TestOverlappedPipeConfigureAndStatusRoundTrip() {
                     bytes >= kHeaderSize && req.magic == kProtocolMagic) {
                     if (req.action == PipeAction::Configure && bytes == sizeof(req) &&
                         req.mode == PowerMode::AlwaysOn && req.exclusionCount == 1 &&
+                        req.startupGraceSec == 12 && req.throttleDelaySec == 9 &&
                         _wcsicmp(req.exclusions[0], L"C:\\Tools\\test.exe") == 0) {
                         serverConfigureOk = true;
                     } else if (req.action == PipeAction::Status && bytes == kHeaderSize) {
@@ -292,6 +334,8 @@ void TestOverlappedPipeConfigureAndStatusRoundTrip() {
             msg.action = PipeAction::Configure;
             msg.mode = PowerMode::AlwaysOn;
             msg.logging = 1;
+            msg.startupGraceSec = 12;
+            msg.throttleDelaySec = 9;
             msg.exclusionCount = 1;
             wcscpy_s(msg.exclusions[0], L"C:\\Tools\\test.exe");
             DWORD written = 0, read = 0;
@@ -336,6 +380,7 @@ int main() {
     TestProcessTreeCycleSafety();
     TestUtf8RoundTrip();
     TestConfigParsingAndFormatting();
+    TestStartupGraceAndBackgroundDelay();
     TestWhitelistParsingValidationAndDedup();
     TestBypassAndPriorityPolicies();
     TestComputeBoostPriority();

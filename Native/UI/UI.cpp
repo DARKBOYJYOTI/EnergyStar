@@ -29,10 +29,40 @@ bool g_serviceOk{};
 bool g_active{};
 bool g_logging{};
 PowerMode g_mode = PowerMode::Automatic;
+DWORD g_startupGraceSec = kDefaultStartupGraceSec;
+DWORD g_throttleDelaySec = kDefaultThrottleDelaySec;
+bool g_syncingTimingUi = false;
 std::vector<std::wstring> g_exclusions;
 std::wstring g_status = L"Status: Connecting to service…";
 ULONGLONG g_savedUntil{};
 HWND g_whitelistTip{};
+
+void InitTimingCombo(HWND combo) {
+    if (!combo) return;
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"On (7 sec)"));
+    SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Off"));
+    SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Custom"));
+}
+
+void SyncTimingRow(HWND page, int comboId, int editId, DWORD seconds, DWORD defaultSec) {
+    HWND combo = GetDlgItem(page, comboId);
+    HWND edit = GetDlgItem(page, editId);
+    if (!combo || !edit) return;
+    int sel = 2;
+    if (seconds == defaultSec) sel = 0;
+    else if (seconds == 0) sel = 1;
+    SendMessageW(combo, CB_SETCURSEL, sel, 0);
+    SetDlgItemInt(page, editId, seconds, FALSE);
+    EnableWindow(edit, sel == 2);
+}
+
+void SyncSettingsTimingUi(HWND page) {
+    g_syncingTimingUi = true;
+    SyncTimingRow(page, IDC_STARTUP_MODE, IDC_STARTUP_SEC, g_startupGraceSec, kDefaultStartupGraceSec);
+    SyncTimingRow(page, IDC_THROTTLE_MODE, IDC_THROTTLE_SEC, g_throttleDelaySec, kDefaultThrottleDelaySec);
+    g_syncingTimingUi = false;
+}
 
 void CopyTextToClipboard(HWND owner, const std::wstring& text) {
     if (!OpenClipboard(owner)) return;
@@ -280,6 +310,8 @@ void LoadSettings() {
     }
     g_logging = message.logging != 0;
     g_active = message.enabled != 0;
+    g_startupGraceSec = energystar::core::ClampTimingSeconds(message.startupGraceSec);
+    g_throttleDelaySec = energystar::core::ClampTimingSeconds(message.throttleDelaySec);
     g_exclusions.clear();
     for (DWORD i = 0; i < message.exclusionCount && i < kMaxExclusions; ++i)
         g_exclusions.emplace_back(message.exclusions[i]);
@@ -302,6 +334,8 @@ bool SaveSettings(HWND owner) {
     message.action = PipeAction::Configure;
     message.mode = g_mode;
     message.logging = g_logging ? 1 : 0;
+    message.startupGraceSec = energystar::core::ClampTimingSeconds(g_startupGraceSec);
+    message.throttleDelaySec = energystar::core::ClampTimingSeconds(g_throttleDelaySec);
     message.exclusionCount = static_cast<DWORD>(std::min<size_t>(g_exclusions.size(), kMaxExclusions));
     for (DWORD i = 0; i < message.exclusionCount; ++i) wcscpy_s(message.exclusions[i], g_exclusions[i].c_str());
     if (!CallService(message)) {
@@ -417,20 +451,31 @@ const wchar_t kHelpText[] =
     L"  Right-click an item in the list and choose \"Copy path\", or select it and press Ctrl+C.\r\n"
     L"• Scrolling:\r\n"
     L"  When paths are long or the list fills up, vertical and horizontal scrollbars allow full viewing.\r\n\r\n"
-    L"4. DEBUG LOGGING (Settings Tab)\r\n"
+    L"4. TIMING & GRACE PERIODS (Settings Tab)\r\n"
+    L"• Startup grace (default 7 sec):\r\n"
+    L"  Prevents newly launched apps from being throttled while they initialize and open their window. Choose On (7 sec), Off (0 sec), or Custom (1-60 sec).\r\n"
+    L"• Throttle delay (default 7 sec):\r\n"
+    L"  Waits before throttling an app after you switch away from it, preventing jitter during quick Alt+Tab switching or popups. Choose On (7 sec), Off (immediate), or Custom (1-60 sec).\r\n"
+    L"• Reset Defaults:\r\n"
+    L"  Restores power mode, timing (7 sec), and logging to defaults while keeping your whitelist.\r\n\r\n"
+    L"5. DEBUG LOGGING (Settings Tab)\r\n"
     L"• By default, logging is turned OFF for maximum performance.\r\n"
     L"• To troubleshoot, check \"Enable debug log\" and click Apply.\r\n"
-    L"• Logs are saved to EnergyStar.log beside the executable (Portable) or in C:\\Program Files\\EnergyStar (Installed).\r\n"
+    L"• Logs are saved to EnergyStar.log beside the executable (Portable) or in C:\\Program Files\\EnergyStar (Installed) with automatic 5 MB rotation.\r\n"
     L"• Logs contain ISO timestamps with timezone, process names, PIDs, boost events, and throttle events.\r\n\r\n"
-    L"5. WINDOWS SERVICE & AGENT\r\n"
+    L"6. WINDOWS SERVICE & AGENT\r\n"
     L"• EnergyStarService runs in Session 0 as a background service to enforce EcoQoS policies.\r\n"
-    L"• The Agent runs in your interactive user session to notify the service when you switch foreground windows.\r\n"
+    L"• The Agent runs in your interactive user session to notify the service when you switch or restore foreground windows.\r\n"
     L"• You can Install, Start, Stop, or Remove the service at any time from the Power or Settings tab.";
 
 const wchar_t kAboutText[] =
     L"EnergyStar " ENERGYSTAR_VERSION_W L"\r\n"
     L"Native Windows Efficiency, Battery & Desktop Responsiveness Optimizer\r\n\r\n"
     L"Made with ❤️ by darkboyjyoti\r\n\r\n"
+    L"HIGHLIGHTS:\r\n"
+    L"• Dynamic Windows EcoQoS & priority management for background apps.\r\n"
+    L"• Configurable Startup Grace & Background Throttle Delay (7 sec default).\r\n"
+    L"• Built-in audio/input protection and UTF-8 whitelist support.\r\n\r\n"
     L"PROJECT REPOSITORY:\r\n"
     L"https://github.com/DARKBOYJYOTI/EnergyStar\r\n\r\n"
     L"CREDITS & ATTRIBUTION:\r\n"
@@ -598,6 +643,11 @@ INT_PTR CALLBACK PageProc(HWND page, UINT message, WPARAM wParam, LPARAM lParam,
             RefreshList(page);
             SetupWhitelistTooltip(page);
         } else if (pageId == IDD_SETTINGS) {
+            InitTimingCombo(GetDlgItem(page, IDC_STARTUP_MODE));
+            InitTimingCombo(GetDlgItem(page, IDC_THROTTLE_MODE));
+            SendDlgItemMessageW(page, IDC_STARTUP_SEC, EM_SETLIMITTEXT, 2, 0);
+            SendDlgItemMessageW(page, IDC_THROTTLE_SEC, EM_SETLIMITTEXT, 2, 0);
+            SyncSettingsTimingUi(page);
             CheckDlgButton(page, IDC_LOGGING, g_logging ? BST_CHECKED : BST_UNCHECKED);
             UpdateServiceUi(page);
             SetTimer(page, kStatusTimer, 3000, nullptr);
@@ -612,7 +662,89 @@ INT_PTR CALLBACK PageProc(HWND page, UINT message, WPARAM wParam, LPARAM lParam,
     }
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
+        const int code = HIWORD(wParam);
         switch (id) {
+        case IDC_STARTUP_MODE:
+            if (code == CBN_SELCHANGE) {
+                const int sel = static_cast<int>(SendDlgItemMessageW(page, IDC_STARTUP_MODE, CB_GETCURSEL, 0, 0));
+                g_syncingTimingUi = true;
+                HWND edit = GetDlgItem(page, IDC_STARTUP_SEC);
+                if (sel == 0) {
+                    g_startupGraceSec = kDefaultStartupGraceSec;
+                    SetDlgItemInt(page, IDC_STARTUP_SEC, g_startupGraceSec, FALSE);
+                    EnableWindow(edit, FALSE);
+                } else if (sel == 1) {
+                    g_startupGraceSec = 0;
+                    SetDlgItemInt(page, IDC_STARTUP_SEC, 0, FALSE);
+                    EnableWindow(edit, FALSE);
+                } else if (sel == 2) {
+                    if (g_startupGraceSec == 0) g_startupGraceSec = kDefaultStartupGraceSec;
+                    SetDlgItemInt(page, IDC_STARTUP_SEC, g_startupGraceSec, FALSE);
+                    EnableWindow(edit, TRUE);
+                    SetFocus(edit);
+                    SendMessageW(edit, EM_SETSEL, 0, -1);
+                }
+                g_syncingTimingUi = false;
+                PropSheet_Changed(GetParent(page), page);
+            }
+            return TRUE;
+        case IDC_THROTTLE_MODE:
+            if (code == CBN_SELCHANGE) {
+                const int sel = static_cast<int>(SendDlgItemMessageW(page, IDC_THROTTLE_MODE, CB_GETCURSEL, 0, 0));
+                g_syncingTimingUi = true;
+                HWND edit = GetDlgItem(page, IDC_THROTTLE_SEC);
+                if (sel == 0) {
+                    g_throttleDelaySec = kDefaultThrottleDelaySec;
+                    SetDlgItemInt(page, IDC_THROTTLE_SEC, g_throttleDelaySec, FALSE);
+                    EnableWindow(edit, FALSE);
+                } else if (sel == 1) {
+                    g_throttleDelaySec = 0;
+                    SetDlgItemInt(page, IDC_THROTTLE_SEC, 0, FALSE);
+                    EnableWindow(edit, FALSE);
+                } else if (sel == 2) {
+                    if (g_throttleDelaySec == 0) g_throttleDelaySec = kDefaultThrottleDelaySec;
+                    SetDlgItemInt(page, IDC_THROTTLE_SEC, g_throttleDelaySec, FALSE);
+                    EnableWindow(edit, TRUE);
+                    SetFocus(edit);
+                    SendMessageW(edit, EM_SETSEL, 0, -1);
+                }
+                g_syncingTimingUi = false;
+                PropSheet_Changed(GetParent(page), page);
+            }
+            return TRUE;
+        case IDC_STARTUP_SEC:
+            if (code == EN_CHANGE && !g_syncingTimingUi) {
+                BOOL translated = FALSE;
+                const UINT val = GetDlgItemInt(page, IDC_STARTUP_SEC, &translated, FALSE);
+                if (translated) {
+                    g_startupGraceSec = energystar::core::ClampTimingSeconds(static_cast<DWORD>(val));
+                    PropSheet_Changed(GetParent(page), page);
+                }
+            }
+            return TRUE;
+        case IDC_THROTTLE_SEC:
+            if (code == EN_CHANGE && !g_syncingTimingUi) {
+                BOOL translated = FALSE;
+                const UINT val = GetDlgItemInt(page, IDC_THROTTLE_SEC, &translated, FALSE);
+                if (translated) {
+                    g_throttleDelaySec = energystar::core::ClampTimingSeconds(static_cast<DWORD>(val));
+                    PropSheet_Changed(GetParent(page), page);
+                }
+            }
+            return TRUE;
+        case IDC_RESET_DEFAULTS:
+            if (MessageBoxW(page,
+                    L"Reset power mode, timing (7 sec), and debug logging to defaults?\n\nYour whitelist will be kept.",
+                    L"EnergyStar", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                g_mode = HasSystemBattery() ? PowerMode::Automatic : PowerMode::AlwaysOn;
+                g_logging = false;
+                g_startupGraceSec = kDefaultStartupGraceSec;
+                g_throttleDelaySec = kDefaultThrottleDelaySec;
+                CheckDlgButton(page, IDC_LOGGING, BST_UNCHECKED);
+                SyncSettingsTimingUi(page);
+                PropSheet_Changed(GetParent(page), page);
+            }
+            return TRUE;
         case IDC_MODE_AUTO:
             if (!HasSystemBattery()) return TRUE;
             g_mode = PowerMode::Automatic;
@@ -672,6 +804,7 @@ INT_PTR CALLBACK PageProc(HWND page, UINT message, WPARAM wParam, LPARAM lParam,
                     Sleep(250);
                     LoadSettings();
                     CheckDlgButton(page, IDC_LOGGING, g_logging ? BST_CHECKED : BST_UNCHECKED);
+                    SyncSettingsTimingUi(page);
                 } else {
                     MessageBoxW(page, L"Failed to install EnergyStar service. Administrator rights are required.", L"EnergyStar", MB_OK | MB_ICONWARNING);
                 }
@@ -702,6 +835,7 @@ INT_PTR CALLBACK PageProc(HWND page, UINT message, WPARAM wParam, LPARAM lParam,
             if (started) {
                 LoadSettings();
                 CheckDlgButton(page, IDC_LOGGING, g_logging ? BST_CHECKED : BST_UNCHECKED);
+                SyncSettingsTimingUi(page);
             } else {
                 RefreshStatus();
             }
@@ -765,6 +899,8 @@ INT_PTR CALLBACK PageProc(HWND page, UINT message, WPARAM wParam, LPARAM lParam,
             } else if (pageId == IDD_WHITELIST) {
                 RefreshList(page);
             } else if (pageId == IDD_SETTINGS) {
+                CheckDlgButton(page, IDC_LOGGING, g_logging ? BST_CHECKED : BST_UNCHECKED);
+                SyncSettingsTimingUi(page);
                 UpdateServiceUi(page);
             }
             SetWindowLongPtrW(page, DWLP_MSGRESULT, 0);

@@ -48,9 +48,12 @@ struct ManagedProcess {
     bool qosApplied{};
 };
 std::unordered_map<DWORD, ManagedProcess> g_managed;
+std::unordered_map<DWORD, ULONGLONG> g_backgroundSince;
 std::unordered_map<DWORD, HANDLE> g_agents;
 HANDLE g_jobObject{};
 std::atomic<DWORD> g_managedCount{};
+std::atomic<DWORD> g_startupGraceSec{ kDefaultStartupGraceSec };
+std::atomic<DWORD> g_throttleDelaySec{ kDefaultThrottleDelaySec };
 std::atomic<bool> g_configChanged{};
 std::wstring g_dataDir;
 std::unordered_map<DWORD, DWORD> g_foregroundPids;
@@ -274,15 +277,43 @@ void Restore(DWORD pid, bool logRestore = true, bool boost = false) {
     }
 }
 
+ULONGLONG FileTimeToU64(const FILETIME& ft) {
+    ULARGE_INTEGER uli{};
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    return uli.QuadPart;
+}
+
 void Throttle(DWORD pid) {
     if (!pid || IsExcluded(pid)) return;
     if (g_managed.contains(pid)) return;
+
+    const DWORD throttleDelaySec = g_throttleDelaySec.load();
+    auto bgIt = g_backgroundSince.find(pid);
+    if (bgIt != g_backgroundSince.end()) {
+        if (!energystar::core::IsBackgroundDelayElapsed(bgIt->second, GetTickCount64(), throttleDelaySec)) {
+            return;
+        }
+        g_backgroundSince.erase(bgIt);
+    }
+
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, FALSE, pid);
     if (!process) return;
     DWORD original = GetPriorityClass(process);
     if (!original) { CloseHandle(process); return; }
     FILETIME created{}, exited{}, kernel{}, user{};
     if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) { CloseHandle(process); return; }
+
+    const DWORD startupGraceSec = g_startupGraceSec.load();
+    if (startupGraceSec > 0) {
+        FILETIME nowFt{};
+        GetSystemTimeAsFileTime(&nowFt);
+        if (energystar::core::IsWithinStartupGrace(FileTimeToU64(created), FileTimeToU64(nowFt), startupGraceSec)) {
+            CloseHandle(process);
+            return;
+        }
+    }
+
     PROCESS_POWER_THROTTLING_STATE state{};
     state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
     state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
@@ -431,6 +462,7 @@ void ScanProcesses() {
                 continue;
             }
             if (found->second.contains(entry.th32ProcessID)) {
+                g_backgroundSince.erase(entry.th32ProcessID);
                 auto itFg = foreground.find(ownerSession);
                 if (IsLoggingEnabled() && itFg != foreground.end() && itFg->second != 0 &&
                     entry.th32ProcessID != itFg->second && g_managed.contains(entry.th32ProcessID)) {
@@ -491,14 +523,25 @@ void ApplyForegroundChanges() {
         std::unordered_set<DWORD> currentTree;
         currentTree.insert(currentPid);
         for (DWORD child : GetDescendants(currentPid, tree)) currentTree.insert(child);
-        for (DWORD pid : currentTree) Boost(pid);
+        for (DWORD pid : currentTree) {
+            g_backgroundSince.erase(pid);
+            Boost(pid);
+        }
 
         if (!prevPid || prevPid == currentPid) continue;
         std::unordered_set<DWORD> previousTree;
         previousTree.insert(prevPid);
         for (DWORD child : GetDescendants(prevPid, tree)) previousTree.insert(child);
+        const DWORD throttleDelaySec = g_throttleDelaySec.load();
+        const ULONGLONG nowMs = GetTickCount64();
         for (DWORD pid : previousTree) {
-            if (!currentTree.contains(pid)) Throttle(pid);
+            if (!currentTree.contains(pid)) {
+                if (throttleDelaySec == 0) {
+                    Throttle(pid);
+                } else {
+                    g_backgroundSince.try_emplace(pid, nowMs);
+                }
+            }
         }
     }
 }
@@ -518,7 +561,10 @@ void LoadConfig() {
     const bool hasBattery = HasSystemBattery();
     std::string configText;
     ReadUtf8File(std::filesystem::path(g_dataDir) / L"EnergyStar.conf", configText);
-    energystar::core::ParseConfigText(configText, hasBattery, g_config.mode, g_config.logging);
+    energystar::core::ParseConfigText(configText, hasBattery, g_config.mode, g_config.logging,
+        g_config.startupGraceSec, g_config.throttleDelaySec);
+    g_startupGraceSec.store(g_config.startupGraceSec);
+    g_throttleDelaySec.store(g_config.throttleDelaySec);
 
     g_config.exclusionCount = 0;
     std::string whitelistText;
@@ -558,7 +604,8 @@ bool SaveConfig(const PipeMessage& input) {
     const std::filesystem::path configTemp = std::filesystem::path(g_dataDir) / L"EnergyStar.conf.tmp";
     const std::filesystem::path listTemp = std::filesystem::path(g_dataDir) / L"whitelist.conf.tmp";
 
-    const std::string configUtf8 = energystar::core::FormatConfigText(input.mode, input.logging, HasSystemBattery());
+    const std::string configUtf8 = energystar::core::FormatConfigText(
+        input.mode, input.logging, HasSystemBattery(), input.startupGraceSec, input.throttleDelaySec);
     if (!WriteUtf8File(configTemp, configUtf8)) return false;
 
     const std::string listUtf8 = energystar::core::FormatWhitelistText(validated);
@@ -693,6 +740,9 @@ DWORD WINAPI PipeThread(void*) {
 }
 
 void WINAPI ProcessTraceEvent(PEVENT_RECORD eventRecord) {
+    // When startup grace is enabled, newly started processes cannot be throttled immediately anyway,
+    // so skip waking ScanProcesses() on every ProcessStart and let the periodic scan handle them.
+    if (g_startupGraceSec.load() > 0) return;
     if (eventRecord && eventRecord->EventHeader.EventDescriptor.Id == 1 && g_processEvent) {
         std::lock_guard guard(g_traceDebounceLock);
         if (energystar::core::ShouldProcessDebouncedEvent(
@@ -888,12 +938,16 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
     g_status.dwCurrentState = SERVICE_RUNNING; SetServiceStatus(g_statusHandle, &g_status);
     HANDLE events[] = { g_stopEvent, g_foregroundEvent, g_processEvent };
     const DWORD eventCount = g_processEvent ? 3 : 2;
+    ULONGLONG lastAgentCheckMs = GetTickCount64();
     DWORD waitResult;
     do {
-        waitResult = WaitForMultipleObjects(eventCount, events, FALSE, 5000);
+        const DWORD waitTimeoutMs = g_backgroundSince.empty() ? 5000 : 2000;
+        waitResult = WaitForMultipleObjects(eventCount, events, FALSE, waitTimeoutMs);
         if (waitResult == WAIT_OBJECT_0) break;
         const bool foregroundEvent = waitResult == WAIT_OBJECT_0 + 1;
-        if (waitResult == WAIT_TIMEOUT) {
+        const ULONGLONG nowMs = GetTickCount64();
+        if (nowMs - lastAgentCheckMs >= 5000) {
+            lastAgentCheckMs = nowMs;
             try {
                 LaunchAgents();
             } catch (...) {
@@ -923,6 +977,7 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
             }
         } else {
             g_scanLogged = false;
+            g_backgroundSince.clear();
             {
                 std::lock_guard guard(g_lock);
                 g_previousForegroundPids.clear();

@@ -135,9 +135,30 @@ std::string_view TrimLine(std::string_view line) {
 }
 } // namespace
 
-void ParseConfigText(std::string_view utf8Content, bool hasBattery, PowerMode& mode, DWORD& logging) {
+DWORD ClampTimingSeconds(DWORD seconds) {
+    return (seconds > kMaxTimingSec) ? kMaxTimingSec : seconds;
+}
+
+namespace {
+bool ParseUnsignedDword(std::string_view text, DWORD& out) {
+    if (text.empty()) return false;
+    ULONGLONG val = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+        val = val * 10 + static_cast<ULONGLONG>(c - '0');
+        if (val > 0xFFFFFFFFULL) val = 0xFFFFFFFFULL;
+    }
+    out = static_cast<DWORD>(val);
+    return true;
+}
+} // namespace
+
+void ParseConfigText(std::string_view utf8Content, bool hasBattery, PowerMode& mode, DWORD& logging,
+    DWORD& startupGraceSec, DWORD& throttleDelaySec) {
     logging = 0;
     mode = hasBattery ? PowerMode::Automatic : PowerMode::AlwaysOn;
+    startupGraceSec = kDefaultStartupGraceSec;
+    throttleDelaySec = kDefaultThrottleDelaySec;
     utf8Content = StripUtf8Bom(utf8Content);
 
     size_t pos = 0;
@@ -150,6 +171,17 @@ void ParseConfigText(std::string_view utf8Content, bool hasBattery, PowerMode& m
         else if (line == "mode=auto") mode = PowerMode::Automatic;
         else if (line == "log=on") logging = 1;
         else if (line == "log=off") logging = 0;
+        else if (line.starts_with("startup_grace=")) {
+            DWORD parsed = kDefaultStartupGraceSec;
+            if (ParseUnsignedDword(line.substr(14), parsed)) {
+                startupGraceSec = ClampTimingSeconds(parsed);
+            }
+        } else if (line.starts_with("throttle_delay=")) {
+            DWORD parsed = kDefaultThrottleDelaySec;
+            if (ParseUnsignedDword(line.substr(15), parsed)) {
+                throttleDelaySec = ClampTimingSeconds(parsed);
+            }
+        }
         pos = (end < utf8Content.size()) ? (end + 1) : utf8Content.size();
     }
 
@@ -158,7 +190,8 @@ void ParseConfigText(std::string_view utf8Content, bool hasBattery, PowerMode& m
     }
 }
 
-std::string FormatConfigText(PowerMode mode, DWORD logging, bool hasBattery) {
+std::string FormatConfigText(PowerMode mode, DWORD logging, bool hasBattery,
+    DWORD startupGraceSec, DWORD throttleDelaySec) {
     PowerMode effective = mode;
     if (!hasBattery && effective == PowerMode::Automatic) {
         effective = PowerMode::AlwaysOn;
@@ -167,8 +200,28 @@ std::string FormatConfigText(PowerMode mode, DWORD logging, bool hasBattery) {
     out += (effective == PowerMode::Off ? "off" : effective == PowerMode::AlwaysOn ? "always" : "auto");
     out += "\nlog=";
     out += (logging ? "on" : "off");
+    out += "\nstartup_grace=";
+    out += std::to_string(ClampTimingSeconds(startupGraceSec));
+    out += "\nthrottle_delay=";
+    out += std::to_string(ClampTimingSeconds(throttleDelaySec));
     out += "\n";
     return out;
+}
+
+bool IsWithinStartupGrace(ULONGLONG processCreated100ns, ULONGLONG now100ns, DWORD startupGraceSec) {
+    const DWORD clamped = ClampTimingSeconds(startupGraceSec);
+    if (clamped == 0) return false;
+    if (now100ns < processCreated100ns) return true;
+    const ULONGLONG grace100ns = static_cast<ULONGLONG>(clamped) * 10000000ULL;
+    return (now100ns - processCreated100ns) < grace100ns;
+}
+
+bool IsBackgroundDelayElapsed(ULONGLONG backgroundSinceMs, ULONGLONG nowMs, DWORD throttleDelaySec) {
+    const DWORD clamped = ClampTimingSeconds(throttleDelaySec);
+    if (clamped == 0 || backgroundSinceMs == 0) return true;
+    if (nowMs < backgroundSinceMs) return false;
+    const ULONGLONG delayMs = static_cast<ULONGLONG>(clamped) * 1000ULL;
+    return (nowMs - backgroundSinceMs) >= delayMs;
 }
 
 std::vector<std::wstring> ParseWhitelistText(std::string_view utf8Content) {

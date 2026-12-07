@@ -5,6 +5,9 @@
 constexpr DWORD kProtocolMagic = 0x45535452;
 constexpr DWORD kMaxExclusions = 64;
 constexpr DWORD kPathChars = MAX_PATH;
+constexpr DWORD kDefaultStartupGraceSec = 7;
+constexpr DWORD kDefaultThrottleDelaySec = 7;
+constexpr DWORD kMaxTimingSec = 60;
 constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\EnergyStar.Control";
 
 enum class PipeAction : DWORD { Status = 1, Configure = 2, Foreground = 3 };
@@ -19,6 +22,8 @@ struct PipeMessage {
     DWORD enabled = 0;
     DWORD processCount = 0;
     DWORD foregroundPid = 0;
+    DWORD startupGraceSec = kDefaultStartupGraceSec;
+    DWORD throttleDelaySec = kDefaultThrottleDelaySec;
     DWORD exclusionCount = 0;
     wchar_t exclusions[kMaxExclusions][kPathChars]{};
 };

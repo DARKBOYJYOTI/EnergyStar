@@ -36,11 +36,22 @@ std::vector<DWORD> GetDescendants(DWORD root, const std::unordered_map<DWORD, st
 std::wstring Utf8ToWide(std::string_view utf8);
 std::string WideToUtf8(std::wstring_view wide);
 
+// Clamps timing seconds into the valid range [0, kMaxTimingSec].
+DWORD ClampTimingSeconds(DWORD seconds);
+
 // Parses EnergyStar.conf (UTF-8, LF or CRLF, optional UTF-8 BOM).
-void ParseConfigText(std::string_view utf8Content, bool hasBattery, PowerMode& mode, DWORD& logging);
+void ParseConfigText(std::string_view utf8Content, bool hasBattery, PowerMode& mode, DWORD& logging,
+    DWORD& startupGraceSec, DWORD& throttleDelaySec);
 
 // Formats EnergyStar.conf as UTF-8.
-std::string FormatConfigText(PowerMode mode, DWORD logging, bool hasBattery);
+std::string FormatConfigText(PowerMode mode, DWORD logging, bool hasBattery,
+    DWORD startupGraceSec, DWORD throttleDelaySec);
+
+// Returns true if a process created at `processCreated100ns` is still within its startup grace period.
+bool IsWithinStartupGrace(ULONGLONG processCreated100ns, ULONGLONG now100ns, DWORD startupGraceSec);
+
+// Returns true if a process that left foreground at `backgroundSinceMs` has waited long enough to throttle.
+bool IsBackgroundDelayElapsed(ULONGLONG backgroundSinceMs, ULONGLONG nowMs, DWORD throttleDelaySec);
 
 // Parses whitelist.conf (UTF-8, LF or CRLF, optional UTF-8 BOM), deduplicating case-insensitively up to kMaxExclusions.
 std::vector<std::wstring> ParseWhitelistText(std::string_view utf8Content);
