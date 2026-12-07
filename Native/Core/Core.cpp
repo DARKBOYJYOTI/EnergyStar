@@ -48,6 +48,25 @@ bool PreferBelowNormalPriorityName(const wchar_t* processName) {
     return false;
 }
 
+bool ShouldExpandForegroundDescendants(const wchar_t* processName) {
+    if (!processName || processName[0] == L'\0') return false;
+    static constexpr const wchar_t* kShellLaunchers[] = {
+        L"explorer.exe",
+        L"StartMenuExperienceHost.exe",
+        L"SearchHost.exe",
+        L"ShellExperienceHost.exe",
+        L"RuntimeBroker.exe",
+        L"sihost.exe",
+        L"svchost.exe",
+        L"ApplicationFrameHost.exe",
+        L"taskmgr.exe"
+    };
+    for (const wchar_t* item : kShellLaunchers) {
+        if (_wcsicmp(processName, item) == 0) return false;
+    }
+    return true;
+}
+
 bool IsPathExcluded(const wchar_t* imagePath, const std::vector<std::wstring>& userExclusions) {
     if (!imagePath || imagePath[0] == L'\0') return true;
     for (const auto& entry : userExclusions) {

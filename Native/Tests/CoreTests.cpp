@@ -218,6 +218,22 @@ void TestBypassAndPriorityPolicies() {
     EXPECT(!PreferBelowNormalPriorityName(L"audiodg.exe"));
     EXPECT(!PreferBelowNormalPriorityName(L"notepad.exe"));
 
+    // Shell/launcher hosts must not expand descendants when focused (e.g. clicking Desktop/Taskbar)
+    EXPECT(!ShouldExpandForegroundDescendants(L"explorer.exe"));
+    EXPECT(!ShouldExpandForegroundDescendants(L"EXPLORER.EXE"));
+    EXPECT(!ShouldExpandForegroundDescendants(L"StartMenuExperienceHost.exe"));
+    EXPECT(!ShouldExpandForegroundDescendants(L"SearchHost.exe"));
+    EXPECT(!ShouldExpandForegroundDescendants(L"RuntimeBroker.exe"));
+    EXPECT(!ShouldExpandForegroundDescendants(L"svchost.exe"));
+    EXPECT(!ShouldExpandForegroundDescendants(L"taskmgr.exe"));
+    EXPECT(!ShouldExpandForegroundDescendants(L""));
+    EXPECT(!ShouldExpandForegroundDescendants(nullptr));
+    // Normal apps and terminals should expand their child processes when focused
+    EXPECT(ShouldExpandForegroundDescendants(L"chrome.exe"));
+    EXPECT(ShouldExpandForegroundDescendants(L"Code.exe"));
+    EXPECT(ShouldExpandForegroundDescendants(L"WindowsTerminal.exe"));
+    EXPECT(ShouldExpandForegroundDescendants(L"notepad.exe"));
+
     // User whitelist + bypass combined
     std::vector<std::wstring> exclusions{ L"C:\\Dev\\compiler.exe" };
     EXPECT(IsPathExcluded(L"c:\\dev\\COMPILER.EXE", exclusions));

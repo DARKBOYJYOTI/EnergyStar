@@ -404,6 +404,20 @@ std::vector<DWORD> GetDescendants(DWORD root, const std::unordered_map<DWORD, st
     return energystar::core::GetDescendants(root, children);
 }
 
+bool ShouldExpandForegroundTree(DWORD pid) {
+    if (!pid) return false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    wchar_t image[MAX_PATH]{};
+    DWORD size = MAX_PATH;
+    bool expand = false;
+    if (QueryFullProcessImageNameW(process, 0, image, &size)) {
+        expand = energystar::core::ShouldExpandForegroundDescendants(energystar::core::ExtractFileName(image));
+    }
+    CloseHandle(process);
+    return expand;
+}
+
 std::unordered_set<DWORD> GetActiveSessions() {
     std::unordered_set<DWORD> active;
     PWTS_SESSION_INFOW sessions = nullptr;
@@ -448,7 +462,9 @@ void ScanProcesses() {
         if (!valid) continue;
         auto& foregroundTree = foregroundTrees[session];
         foregroundTree.insert(pid);
-        for (DWORD child : GetDescendants(pid, tree)) foregroundTree.insert(child);
+        if (ShouldExpandForegroundTree(pid)) {
+            for (DWORD child : GetDescendants(pid, tree)) foregroundTree.insert(child);
+        }
     }
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return;
@@ -522,7 +538,9 @@ void ApplyForegroundChanges() {
 
         std::unordered_set<DWORD> currentTree;
         currentTree.insert(currentPid);
-        for (DWORD child : GetDescendants(currentPid, tree)) currentTree.insert(child);
+        if (ShouldExpandForegroundTree(currentPid)) {
+            for (DWORD child : GetDescendants(currentPid, tree)) currentTree.insert(child);
+        }
         for (DWORD pid : currentTree) {
             g_backgroundSince.erase(pid);
             Boost(pid);
@@ -531,7 +549,9 @@ void ApplyForegroundChanges() {
         if (!prevPid || prevPid == currentPid) continue;
         std::unordered_set<DWORD> previousTree;
         previousTree.insert(prevPid);
-        for (DWORD child : GetDescendants(prevPid, tree)) previousTree.insert(child);
+        if (ShouldExpandForegroundTree(prevPid)) {
+            for (DWORD child : GetDescendants(prevPid, tree)) previousTree.insert(child);
+        }
         const DWORD throttleDelaySec = g_throttleDelaySec.load();
         const ULONGLONG nowMs = GetTickCount64();
         for (DWORD pid : previousTree) {

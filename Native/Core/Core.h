@@ -20,6 +20,11 @@ bool IsBypassProcessName(const wchar_t* processName);
 // Returns true if the process name should receive BELOW_NORMAL instead of IDLE priority.
 bool PreferBelowNormalPriorityName(const wchar_t* processName);
 
+// Returns true if a foreground process's descendant tree should be boosted together.
+// Shell/launcher hosts (such as explorer.exe) return false so clicking Desktop/Taskbar
+// does not un-throttle unrelated apps launched from them.
+bool ShouldExpandForegroundDescendants(const wchar_t* processName);
+
 // Returns true if the full image path matches the user whitelist or the built-in bypass list.
 bool IsPathExcluded(const wchar_t* imagePath, const std::vector<std::wstring>& userExclusions);
 
