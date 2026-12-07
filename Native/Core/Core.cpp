@@ -18,13 +18,13 @@ const wchar_t* ExtractFileName(const wchar_t* path) {
 bool IsBypassProcessName(const wchar_t* processName) {
     if (!processName || processName[0] == L'\0') return true;
     static constexpr const wchar_t* kBypass[] = {
-        L"EnergyStar.exe", L"EnergyStar.Service.exe", L"EnergyStar.Agent.exe",
-        L"explorer.exe", L"dwm.exe", L"taskmgr.exe", L"procmon.exe", L"procmon64.exe",
-        L"msedge.exe", L"WebViewHost.exe", L"ApplicationFrameHost.exe", L"Widgets.exe",
+        L"EnergyStar.exe",
+        L"explorer.exe", L"dwm.exe", L"taskmgr.exe",
+        L"WebViewHost.exe", L"ApplicationFrameHost.exe",
         L"ShellExperienceHost.exe", L"StartMenuExperienceHost.exe", L"SearchHost.exe",
         L"sihost.exe", L"fontdrvhost.exe", L"LockApp.exe", L"TabTip.exe", L"ChsIME.exe",
         L"TextInputHost.exe", L"ctfmon.exe", L"csrss.exe", L"smss.exe", L"svchost.exe",
-        L"WUDFRd.exe", L"firefox.exe",
+        L"WUDFRd.exe",
         // Audio isolation and audio APO services: throttling causes crackling and dropouts.
         L"audiodg.exe", L"RtkAudUService64.exe",
         L"Nahimic3.exe", L"NahimicAPO4Volume.exe", L"NahimicNotifSys.exe",

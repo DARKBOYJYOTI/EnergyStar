@@ -204,6 +204,12 @@ void TestBypassAndPriorityPolicies() {
     EXPECT(IsBypassProcessName(L"RtkAudUService64.exe"));
     EXPECT(IsBypassProcessName(L"explorer.exe"));
     EXPECT(IsBypassProcessName(L"EnergyStar.exe"));
+    EXPECT(!IsBypassProcessName(L"EnergyStar.Service.exe"));
+    EXPECT(!IsBypassProcessName(L"EnergyStar.Agent.exe"));
+    EXPECT(!IsBypassProcessName(L"msedge.exe"));
+    EXPECT(!IsBypassProcessName(L"firefox.exe"));
+    EXPECT(!IsBypassProcessName(L"Widgets.exe"));
+    EXPECT(!IsBypassProcessName(L"procmon.exe"));
     EXPECT(!IsBypassProcessName(L"notepad.exe"));
 
     // Safe background helpers get BELOW_NORMAL
