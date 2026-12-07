@@ -1,1 +1,32 @@
+#include <winver.h>
+
 1 ICON "@ICON_FILE@"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION @ENERGYSTAR_VER_MAJOR@,@ENERGYSTAR_VER_MINOR@,@ENERGYSTAR_VER_PATCH@,0
+PRODUCTVERSION @ENERGYSTAR_VER_MAJOR@,@ENERGYSTAR_VER_MINOR@,@ENERGYSTAR_VER_PATCH@,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "EnergyStar Community\0"
+            VALUE "FileDescription", "EnergyStar - Background Efficiency & Responsiveness Optimizer\0"
+            VALUE "FileVersion", "@ENERGYSTAR_VERSION@\0"
+            VALUE "InternalName", "EnergyStar\0"
+            VALUE "LegalCopyright", "MIT License\0"
+            VALUE "OriginalFilename", "EnergyStar.exe\0"
+            VALUE "ProductName", "EnergyStar\0"
+            VALUE "ProductVersion", "@ENERGYSTAR_VERSION@\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

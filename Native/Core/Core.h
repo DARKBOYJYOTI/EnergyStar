@@ -1,0 +1,62 @@
+#pragma once
+#include <windows.h>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+#include "../Shared/Protocol.h"
+
+namespace energystar::core {
+
+constexpr ULONGLONG kDefaultLogMaxBytes = 5ULL * 1024ULL * 1024ULL;
+constexpr ULONGLONG kDefaultProcessEventDebounceMs = 500ULL;
+
+// Extracts the filename portion after the last backslash or forward slash.
+const wchar_t* ExtractFileName(const wchar_t* path);
+
+// Returns true if the process name is in the built-in system/shell/audio/input bypass list.
+bool IsBypassProcessName(const wchar_t* processName);
+
+// Returns true if the process name should receive BELOW_NORMAL instead of IDLE priority.
+bool PreferBelowNormalPriorityName(const wchar_t* processName);
+
+// Returns true if the full image path matches the user whitelist or the built-in bypass list.
+bool IsPathExcluded(const wchar_t* imagePath, const std::vector<std::wstring>& userExclusions);
+
+// Validates that a whitelist entry is a non-empty absolute .exe path within kPathChars.
+bool ValidateWhitelistPath(const wchar_t* path);
+
+// Case-insensitive duplicate check for Windows file paths.
+bool HasDuplicatePathIgnoreCase(const std::vector<std::wstring>& list, const std::wstring& candidate);
+
+// Cycle-safe BFS traversal of all descendant PIDs of `root`.
+std::vector<DWORD> GetDescendants(DWORD root, const std::unordered_map<DWORD, std::vector<DWORD>>& children);
+
+// UTF-8 <-> UTF-16 conversions using Win32 CP_UTF8.
+std::wstring Utf8ToWide(std::string_view utf8);
+std::string WideToUtf8(std::wstring_view wide);
+
+// Parses EnergyStar.conf (UTF-8, LF or CRLF, optional UTF-8 BOM).
+void ParseConfigText(std::string_view utf8Content, bool hasBattery, PowerMode& mode, DWORD& logging);
+
+// Formats EnergyStar.conf as UTF-8.
+std::string FormatConfigText(PowerMode mode, DWORD logging, bool hasBattery);
+
+// Parses whitelist.conf (UTF-8, LF or CRLF, optional UTF-8 BOM), deduplicating case-insensitively up to kMaxExclusions.
+std::vector<std::wstring> ParseWhitelistText(std::string_view utf8Content);
+
+// Formats whitelist.conf as UTF-8.
+std::string FormatWhitelistText(const std::vector<std::wstring>& paths);
+
+// Computes the priority class to apply when boosting a foreground process.
+// Returns 0 if the priority should not be changed (e.g., unmanaged process).
+DWORD ComputeBoostPriority(DWORD currentPriority, bool isManaged, DWORD savedOriginalPriority);
+
+// Returns true if an event at `nowMs` should be processed given `lastEventMs` and `minIntervalMs`.
+// Updates `lastEventMs` when returning true.
+bool ShouldProcessDebouncedEvent(ULONGLONG nowMs, ULONGLONG& lastEventMs, ULONGLONG minIntervalMs);
+
+// Returns true when the log file size has reached or exceeded `maxSizeBytes`.
+bool ShouldRotateLog(ULONGLONG currentSizeBytes, ULONGLONG maxSizeBytes);
+
+} // namespace energystar::core

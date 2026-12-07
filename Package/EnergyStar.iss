@@ -68,10 +68,12 @@ procedure StopEnergyStarServiceAndProcesses();
 var
   ResultCode: Integer;
 begin
+  // Give the service a clean stop first so it can restore EcoQoS and process priorities.
   Exec(ExpandConstant('{cmd}'), '/c net stop EnergyStarService >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{cmd}'), '/c sc stop EnergyStarService >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{cmd}'), '/c taskkill /F /IM EnergyStar.exe >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(500);
+  // Only terminate lingering UI/agent instances after the service has exited.
+  Exec(ExpandConstant('{cmd}'), '/c taskkill /F /IM EnergyStar.exe >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
 end;
 
 function InitializeSetup(): Boolean;

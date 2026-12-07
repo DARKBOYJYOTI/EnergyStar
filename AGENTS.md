@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Windows-only native C++20 app. One binary serves as UI, Windows service, and per-session foreground agent. No tests, no package manager, no external runtime.
+Windows-only native C++20 app. One binary serves as UI, Windows service, and per-session foreground agent. Zero external dependencies or runtime; core policy/parsing logic is tested via CTest (`Native/Tests/CoreTests.cpp`).
 
 ## Build
 
@@ -22,9 +22,8 @@ Installer (CI installs Inno Setup via Chocolatey):
   "/DOutputDir=$((Resolve-Path dist/setups).Path)" Package/EnergyStar.iss
 ```
 
-- CI (`.github/workflows/build.yml`) builds both x64 and ARM64, packages portable + setup, and publishes a GitHub Release on `v*` tags or manual dispatch.
-- Version is duplicated: `Package/EnergyStar.iss` `AppVersion` and hardcoded text in workflow release notes. Update both.
-- No lint/test/format target. Verification is a Release build for both architectures.
+- CI (`.github/workflows/build.yml`) builds both x64 and ARM64, runs `ctest` on x64 (`EnergyStarCoreTests`), packages portable + setup, and publishes a GitHub Release on `v*` tags or manual dispatch.
+- Version is injected from CI tags via `-DENERGYSTAR_VERSION=...` into `Native/Shared/Version.h.in`, `Native/Assets/EnergyStar.rc.in`, and `Package/EnergyStar.iss`.
 
 ## Entrypoint and modes
 

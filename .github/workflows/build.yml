@@ -39,24 +39,45 @@ jobs:
 
       - name: Configure and build native applications
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
-          cmake -S Native -B "build/${{ matrix.arch }}" -A ${{ matrix.arch }}
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG } else { $env:REF_NAME }
+          $appVersion = if ($tag -match '^v?\d+\.\d+\.\d+') { $tag -replace '^v','' } else { '2.0.0' }
+          cmake -S Native -B "build/$env:TARGET_ARCH" -A $env:TARGET_ARCH "-DENERGYSTAR_VERSION=$appVersion" -DBUILD_TESTING=ON
           if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed.' }
-          cmake --build "build/${{ matrix.arch }}" --config Release
+          cmake --build "build/$env:TARGET_ARCH" --config Release
           if ($LASTEXITCODE -ne 0) { throw 'Native build failed.' }
+
+      - name: Run unit tests (x64)
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          ctest --test-dir build/x64 -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw 'Unit tests failed.' }
 
       - name: Package setup and portable builds
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
-          choco install innosetup --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup install failed.' }
-          $payload = "build/${{ matrix.arch }}/bin"
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
-          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag_name }}' } else { '${{ github.ref_name }}' }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup install failed.' }
+          }
+          $payload = "build/$env:TARGET_ARCH/bin"
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG } else { $env:REF_NAME }
           $appVersion = if ($tag -match '^v?\d+\.\d+\.\d+') { $tag -replace '^v','' } else { '2.0.0' }
           New-Item -ItemType Directory -Force -Path dist/portable, dist/setups | Out-Null
-          Copy-Item "$payload/EnergyStar.exe" "dist/portable/EnergyStar-portable-${{ matrix.arch }}.exe"
-          & $iscc "/DAppArch=${{ matrix.arch }}" "/DAppVersion=$appVersion" "/DPayloadDir=$((Resolve-Path $payload).Path)" "/DOutputDir=$((Resolve-Path dist/setups).Path)" Package/EnergyStar.iss
+          Copy-Item "$payload/EnergyStar.exe" "dist/portable/EnergyStar-portable-$env:TARGET_ARCH.exe"
+          & $iscc "/DAppArch=$env:TARGET_ARCH" "/DAppVersion=$appVersion" "/DPayloadDir=$((Resolve-Path $payload).Path)" "/DOutputDir=$((Resolve-Path dist/setups).Path)" Package/EnergyStar.iss
           if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
 
       - uses: actions/upload-artifact@v4
@@ -91,8 +112,12 @@ jobs:
 
       - name: Prepare release notes
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag_name }}' } else { '${{ github.ref_name }}' }
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG } else { $env:REF_NAME }
           $version = $tag -replace '^v',''
           $notes = @'
           ## EnergyStar __VERSION__ Release
@@ -121,13 +146,18 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
-          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag_name }}' } else { '${{ github.ref_name }}' }
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG } else { $env:REF_NAME }
           if (-not $tag) { $tag = 'v2.0.0-beta.1' }
 
           $isPrerelease = $true
-          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
-              $isPrerelease = ('${{ inputs.prerelease }}' -eq 'true')
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+              $isPrerelease = ($env:INPUT_PRERELEASE -eq 'true')
           } elseif (-not ($tag -match '-(beta|alpha|rc|pre)')) {
               $isPrerelease = $false
           }
@@ -154,8 +184,8 @@ jobs:
           } else {
               Write-Host "Creating new release $tag..."
               if ($isPrerelease) {
-                  gh release create $tag --title "EnergyStar $tag" --notes-file release-notes.md --prerelease --target ${{ github.sha }} $files
+                  gh release create $tag --title "EnergyStar $tag" --notes-file release-notes.md --prerelease --target $env:COMMIT_SHA $files
               } else {
-                  gh release create $tag --title "EnergyStar $tag" --notes-file release-notes.md --target ${{ github.sha }} $files
+                  gh release create $tag --title "EnergyStar $tag" --notes-file release-notes.md --target $env:COMMIT_SHA $files
               }
           }

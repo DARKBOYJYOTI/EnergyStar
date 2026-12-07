@@ -60,7 +60,8 @@ DWORD SendForeground(DWORD pid) {
 }
 
 void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND window, LONG, LONG, DWORD, DWORD) {
-    DWORD pid = GetForegroundProcess(window);
+    HWND target = window ? window : GetForegroundWindow();
+    DWORD pid = GetForegroundProcess(target);
     if (pid) SendForeground(pid);
 }
 }
@@ -76,18 +77,27 @@ int RunAgentProcess() {
     HANDLE mutex = CreateMutexW(attributes.lpSecurityDescriptor ? &attributes : nullptr, TRUE, mutexName.c_str());
     if (descriptor) LocalFree(descriptor);
     if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) { if (mutex) CloseHandle(mutex); return 0; }
-    HWINEVENTHOOK hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+    HWINEVENTHOOK fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
         ForegroundChanged, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    if (!hook) { CloseHandle(mutex); return 1; }
+    if (!fgHook) { CloseHandle(mutex); return 1; }
+    // Also listen for unminimize events, since restoring a minimized window does not always emit EVENT_SYSTEM_FOREGROUND.
+    HWINEVENTHOOK restoreHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
+        ForegroundChanged, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     HWND foreground = GetForegroundWindow();
     DWORD initialPid = GetForegroundProcess(foreground);
-    if (initialPid) SendForeground(initialPid);
+    if (initialPid) {
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            if (SendForeground(initialPid) == ERROR_SUCCESS) break;
+            Sleep(200);
+        }
+    }
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
-    UnhookWinEvent(hook);
+    if (restoreHook) UnhookWinEvent(restoreHook);
+    UnhookWinEvent(fgHook);
     CloseHandle(mutex);
     return 0;
 }

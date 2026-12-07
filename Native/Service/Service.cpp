@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <atomic>
 #include <cmath>
+#include "../Core/Core.h"
 #include "../Shared/Protocol.h"
 #include "../App.h"
 
@@ -55,6 +56,37 @@ std::wstring g_dataDir;
 std::unordered_map<DWORD, DWORD> g_foregroundPids;
 std::unordered_map<DWORD, DWORD> g_previousForegroundPids;
 bool g_scanLogged = false;
+std::mutex g_traceDebounceLock;
+ULONGLONG g_lastProcessEventMs = 0;
+
+bool ReadUtf8File(const std::filesystem::path& path, std::string& out) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 1024 * 1024) {
+        CloseHandle(file);
+        return false;
+    }
+    out.resize(static_cast<size_t>(size.QuadPart));
+    DWORD read = 0;
+    const bool ok = size.QuadPart == 0 ||
+        (ReadFile(file, out.data(), static_cast<DWORD>(size.QuadPart), &read, nullptr) && read == static_cast<DWORD>(size.QuadPart));
+    CloseHandle(file);
+    if (!ok) out.clear();
+    return ok;
+}
+
+bool WriteUtf8File(const std::filesystem::path& path, const std::string& content) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool ok = content.empty() ||
+        (WriteFile(file, content.data(), static_cast<DWORD>(content.size()), &written, nullptr) &&
+            written == static_cast<DWORD>(content.size()));
+    CloseHandle(file);
+    return ok;
+}
 
 std::wstring GetProcessName(DWORD pid) {
     if (pid == 0) return L"System Idle Process";
@@ -117,10 +149,21 @@ void Log(const wchar_t* level, const std::wstring& text, bool force = false) {
         tzSign, tzHours, tzMins);
 
     try {
-        std::wofstream log(std::filesystem::path(g_dataDir) / L"EnergyStar.log", std::ios::app);
-        if (log) {
-            log << timeBuf << L" [" << level << L"] " << text << L"\n";
-            log.flush();
+        const std::filesystem::path logPath = std::filesystem::path(g_dataDir) / L"EnergyStar.log";
+        std::error_code ec;
+        const auto currentSize = std::filesystem::exists(logPath, ec) ? std::filesystem::file_size(logPath, ec) : 0;
+        if (!ec && energystar::core::ShouldRotateLog(currentSize, energystar::core::kDefaultLogMaxBytes)) {
+            const std::filesystem::path backupPath = std::filesystem::path(g_dataDir) / L"EnergyStar.log.1";
+            MoveFileExW(logPath.c_str(), backupPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        HANDLE file = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            std::wstring line = std::wstring(timeBuf) + L" [" + level + L"] " + text + L"\r\n";
+            std::string utf8 = energystar::core::WideToUtf8(line);
+            DWORD written = 0;
+            WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+            CloseHandle(file);
         }
     } catch (...) {
     }
@@ -157,22 +200,14 @@ bool IsExcluded(DWORD pid) {
     DWORD size = MAX_PATH;
     bool excluded = true;
     if (QueryFullProcessImageNameW(process, 0, image, &size)) {
-        std::lock_guard guard(g_lock);
-        excluded = false;
-        for (DWORD i = 0; i < g_config.exclusionCount; ++i)
-            if (_wcsicmp(image, g_config.exclusions[i]) == 0) excluded = true;
-        const wchar_t* name = wcsrchr(image, L'\\');
-        name = name ? name + 1 : image;
-        static const wchar_t* bypass[] = {
-            L"EnergyStar.exe", L"EnergyStar.Service.exe", L"EnergyStar.Agent.exe",
-            L"explorer.exe", L"dwm.exe", L"taskmgr.exe", L"procmon.exe", L"procmon64.exe",
-            L"msedge.exe", L"WebViewHost.exe", L"ApplicationFrameHost.exe", L"Widgets.exe",
-            L"ShellExperienceHost.exe", L"StartMenuExperienceHost.exe", L"SearchHost.exe",
-            L"sihost.exe", L"fontdrvhost.exe", L"LockApp.exe", L"TabTip.exe", L"ChsIME.exe",
-            L"ctfmon.exe", L"csrss.exe", L"smss.exe", L"svchost.exe", L"WUDFRd.exe",
-            L"firefox.exe"
-        };
-        for (auto item : bypass) if (_wcsicmp(name, item) == 0) excluded = true;
+        std::vector<std::wstring> exclusions;
+        {
+            std::lock_guard guard(g_lock);
+            exclusions.reserve(g_config.exclusionCount);
+            for (DWORD i = 0; i < g_config.exclusionCount; ++i)
+                exclusions.emplace_back(g_config.exclusions[i]);
+        }
+        excluded = energystar::core::IsPathExcluded(image, exclusions);
     }
     CloseHandle(process);
     return excluded;
@@ -182,26 +217,21 @@ bool PreferBelowNormalPriority(HANDLE process) {
     wchar_t image[MAX_PATH]{};
     DWORD size = MAX_PATH;
     if (!QueryFullProcessImageNameW(process, 0, image, &size)) return false;
-    const wchar_t* name = wcsrchr(image, L'\\');
-    name = name ? name + 1 : image;
-    static const wchar_t* critical[] = {
-        L"RuntimeBroker.exe", L"taskhostw.exe", L"ShellHost.exe", L"TextInputHost.exe",
-        L"dllhost.exe", L"audiodg.exe", L"RtkAudUService64.exe",
-        L"Nahimic3.exe", L"NahimicAPO4Volume.exe", L"NahimicNotifSys.exe",
-        L"NahimicSvc32.exe", L"NahimicSvc64.exe",
-        L"igfxEM.exe", L"IGCC.exe", L"IGCCTray.exe"
-    };
-    for (auto item : critical) {
-        if (_wcsicmp(name, item) == 0) return true;
-    }
-    return false;
+    return energystar::core::PreferBelowNormalPriorityName(energystar::core::ExtractFileName(image));
 }
 
 void Restore(DWORD pid, bool logRestore = true, bool boost = false) {
     auto it = g_managed.find(pid);
     if (it == g_managed.end()) return;
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, FALSE, pid);
-    if (!process) return;
+    if (!process) {
+        DWORD sessionId = 0;
+        if (!ProcessIdToSessionId(pid, &sessionId)) {
+            g_managed.erase(it);
+            g_managedCount = static_cast<DWORD>(g_managed.size());
+        }
+        return;
+    }
     FILETIME created{}, exited{}, kernel{}, user{};
     if (!GetProcessTimes(process, &created, &exited, &kernel, &user) ||
         CompareFileTime(&created, &it->second.created) != 0) {
@@ -214,7 +244,9 @@ void Restore(DWORD pid, bool logRestore = true, bool boost = false) {
     if (it->second.qosApplied) {
         PROCESS_POWER_THROTTLING_STATE state{};
         state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-        state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        // HighQoS (ControlMask = EXECUTION_SPEED, StateMask = 0) when boosting foreground;
+        // OS DefaultQoS (ControlMask = 0, StateMask = 0) when restoring on off/whitelist/stop.
+        state.ControlMask = boost ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
         state.StateMask = 0;
         qosRestored = SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state));
     }
@@ -272,35 +304,54 @@ void Throttle(DWORD pid) {
             } catch (...) {
             }
         }
-    } else {
-        PROCESS_POWER_THROTTLING_STATE restore{};
-        restore.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-        restore.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-        SetProcessInformation(process, ProcessPowerThrottling, &restore, sizeof(restore));
-        if (priorityApplied) SetPriorityClass(process, original);
     }
     CloseHandle(process);
 }
 
 void Boost(DWORD pid) {
-    if (!pid) return;
+    if (!pid || IsExcluded(pid)) return;
+    auto it = g_managed.find(pid);
+    const bool isManaged = it != g_managed.end();
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, FALSE, pid);
-    if (!process) return;
+    if (!process) {
+        if (isManaged) {
+            DWORD sessionId = 0;
+            if (!ProcessIdToSessionId(pid, &sessionId)) {
+                g_managed.erase(it);
+                g_managedCount = static_cast<DWORD>(g_managed.size());
+            }
+        }
+        return;
+    }
+    bool sameProcess = false;
+    DWORD savedOriginal = 0;
+    if (isManaged) {
+        FILETIME created{}, exited{}, kernel{}, user{};
+        sameProcess = GetProcessTimes(process, &created, &exited, &kernel, &user) &&
+            CompareFileTime(&created, &it->second.created) == 0;
+        if (!sameProcess) {
+            g_managed.erase(it);
+            g_managedCount = static_cast<DWORD>(g_managed.size());
+        } else {
+            savedOriginal = it->second.priority;
+        }
+    }
     PROCESS_POWER_THROTTLING_STATE state{};
     state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
     state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
     state.StateMask = 0;
     BOOL qosOff = SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state));
     BOOL priorityOk = TRUE;
-    DWORD priority = GetPriorityClass(process);
-    if (priority == IDLE_PRIORITY_CLASS || priority == BELOW_NORMAL_PRIORITY_CLASS) {
-        priorityOk = SetPriorityClass(process, NORMAL_PRIORITY_CLASS);
+    const DWORD currentPriority = GetPriorityClass(process);
+    const DWORD targetPriority = energystar::core::ComputeBoostPriority(currentPriority, sameProcess, savedOriginal);
+    if (targetPriority != 0) {
+        priorityOk = SetPriorityClass(process, targetPriority);
     }
     CloseHandle(process);
-    if (qosOff && priorityOk) {
-        auto it = g_managed.find(pid);
-        if (it != g_managed.end()) {
-            g_managed.erase(it);
+    if (sameProcess && qosOff && priorityOk) {
+        auto currentIt = g_managed.find(pid);
+        if (currentIt != g_managed.end()) {
+            g_managed.erase(currentIt);
             g_managedCount = static_cast<DWORD>(g_managed.size());
         }
     }
@@ -319,13 +370,7 @@ std::unordered_map<DWORD, std::vector<DWORD>> GetProcessTree() {
 }
 
 std::vector<DWORD> GetDescendants(DWORD root, const std::unordered_map<DWORD, std::vector<DWORD>>& children) {
-    std::vector<DWORD> result, pending{ root };
-    for (size_t i = 0; i < pending.size(); ++i) {
-        auto found = children.find(pending[i]);
-        if (found == children.end()) continue;
-        for (DWORD child : found->second) { result.push_back(child); pending.push_back(child); }
-    }
-    return result;
+    return energystar::core::GetDescendants(root, children);
 }
 
 std::unordered_set<DWORD> GetActiveSessions() {
@@ -416,7 +461,8 @@ void ScanProcesses() {
             continue;
         }
         FILETIME created{}, exited{}, kernel{}, user{};
-        bool sameProcess = GetProcessTimes(process, &created, &exited, &kernel, &user) &&
+        const bool stillAlive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        bool sameProcess = stillAlive && GetProcessTimes(process, &created, &exited, &kernel, &user) &&
             CompareFileTime(&created, &it->second.created) == 0;
         CloseHandle(process);
         if (!sameProcess) { it = g_managed.erase(it); g_managedCount = static_cast<DWORD>(g_managed.size()); continue; }
@@ -469,68 +515,64 @@ bool HasSystemBattery() {
 
 void LoadConfig() {
     std::lock_guard guard(g_lock);
-    g_config.logging = 0;
     const bool hasBattery = HasSystemBattery();
-    g_config.mode = hasBattery ? PowerMode::Automatic : PowerMode::AlwaysOn;
-    std::wifstream config(std::filesystem::path(g_dataDir) / L"EnergyStar.conf");
-    std::wstring line;
-    while (std::getline(config, line)) {
-        if (line == L"mode=always") g_config.mode = PowerMode::AlwaysOn;
-        else if (line == L"mode=off") g_config.mode = PowerMode::Off;
-        else if (line == L"mode=auto") g_config.mode = PowerMode::Automatic;
-        else if (line == L"log=on") g_config.logging = 1;
-        else if (line == L"log=off") g_config.logging = 0;
-    }
-    if (!hasBattery && g_config.mode == PowerMode::Automatic) {
-        g_config.mode = PowerMode::AlwaysOn;
-    }
+    std::string configText;
+    ReadUtf8File(std::filesystem::path(g_dataDir) / L"EnergyStar.conf", configText);
+    energystar::core::ParseConfigText(configText, hasBattery, g_config.mode, g_config.logging);
+
     g_config.exclusionCount = 0;
-    std::wifstream whitelist(std::filesystem::path(g_dataDir) / L"whitelist.conf");
-    while (std::getline(whitelist, line) && g_config.exclusionCount < kMaxExclusions) {
-        wchar_t full[MAX_PATH]{};
-        const DWORD length = GetFullPathNameW(line.c_str(), MAX_PATH, full, nullptr);
-        if (length > 0 && length < MAX_PATH && wcsrchr(full, L'.'))
-            wcscpy_s(g_config.exclusions[g_config.exclusionCount++], full);
+    std::string whitelistText;
+    if (ReadUtf8File(std::filesystem::path(g_dataDir) / L"whitelist.conf", whitelistText)) {
+        const auto parsed = energystar::core::ParseWhitelistText(whitelistText);
+        for (const auto& entry : parsed) {
+            if (g_config.exclusionCount >= kMaxExclusions) break;
+            wchar_t full[MAX_PATH]{};
+            const DWORD length = GetFullPathNameW(entry.c_str(), MAX_PATH, full, nullptr);
+            if (length > 0 && length < MAX_PATH && energystar::core::ValidateWhitelistPath(full))
+                wcscpy_s(g_config.exclusions[g_config.exclusionCount++], full);
+        }
     }
 }
 
 bool SaveConfig(const PipeMessage& input) {
     if (input.exclusionCount > kMaxExclusions || input.mode > PowerMode::Off) return false;
+    std::vector<std::wstring> validated;
+    validated.reserve(input.exclusionCount);
     for (DWORD i = 0; i < input.exclusionCount; ++i) {
         const wchar_t* end = static_cast<const wchar_t*>(wmemchr(input.exclusions[i], L'\0', kPathChars));
-        if (!end || end == input.exclusions[i] || !wcsrchr(input.exclusions[i], L'\\')) return false;
-        const wchar_t* extension = wcsrchr(input.exclusions[i], L'.');
-        if (!extension || _wcsicmp(extension, L".exe") != 0) return false;
+        if (!end || !energystar::core::ValidateWhitelistPath(input.exclusions[i])) return false;
         wchar_t canonical[MAX_PATH]{};
         const DWORD canonicalLength = GetFullPathNameW(input.exclusions[i], MAX_PATH, canonical, nullptr);
         if (canonicalLength == 0 || canonicalLength >= MAX_PATH) return false;
+        if (!energystar::core::HasDuplicatePathIgnoreCase(validated, canonical)) {
+            validated.emplace_back(canonical);
+        }
     }
     bool loggingJustEnabled = false;
     {
         std::lock_guard guard(g_lock);
         loggingJustEnabled = (!g_config.logging && input.logging);
     }
-    wchar_t configTemp[MAX_PATH]{}, listTemp[MAX_PATH]{}, configFile[MAX_PATH]{}, listFile[MAX_PATH]{};
-    swprintf_s(configFile, L"%s\\EnergyStar.conf", g_dataDir.c_str());
-    swprintf_s(listFile, L"%s\\whitelist.conf", g_dataDir.c_str());
-    swprintf_s(configTemp, L"%s.tmp", configFile);
-    swprintf_s(listTemp, L"%s.tmp", listFile);
-    {
-        std::wofstream out(configTemp);
-        if (!out) return false;
-        PowerMode effectiveMode = input.mode;
-        if (!HasSystemBattery() && effectiveMode == PowerMode::Automatic) {
-            effectiveMode = PowerMode::AlwaysOn;
-        }
-        out << L"mode=" << (effectiveMode == PowerMode::Off ? L"off" : effectiveMode == PowerMode::AlwaysOn ? L"always" : L"auto") << L"\nlog=" << (input.logging ? L"on" : L"off") << L"\n";
+    const std::filesystem::path configFile = std::filesystem::path(g_dataDir) / L"EnergyStar.conf";
+    const std::filesystem::path listFile = std::filesystem::path(g_dataDir) / L"whitelist.conf";
+    const std::filesystem::path configTemp = std::filesystem::path(g_dataDir) / L"EnergyStar.conf.tmp";
+    const std::filesystem::path listTemp = std::filesystem::path(g_dataDir) / L"whitelist.conf.tmp";
+
+    const std::string configUtf8 = energystar::core::FormatConfigText(input.mode, input.logging, HasSystemBattery());
+    if (!WriteUtf8File(configTemp, configUtf8)) return false;
+
+    const std::string listUtf8 = energystar::core::FormatWhitelistText(validated);
+    if (!WriteUtf8File(listTemp, listUtf8)) {
+        DeleteFileW(configTemp.c_str());
+        return false;
     }
-    {
-        std::wofstream out(listTemp);
-        if (!out) { DeleteFileW(configTemp); return false; }
-        for (DWORD i = 0; i < input.exclusionCount; ++i) out << input.exclusions[i] << L"\n";
+
+    if (!MoveFileExW(configTemp.c_str(), configFile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ||
+        !MoveFileExW(listTemp.c_str(), listFile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(configTemp.c_str());
+        DeleteFileW(listTemp.c_str());
+        return false;
     }
-    if (!MoveFileExW(configTemp, configFile, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ||
-        !MoveFileExW(listTemp, listFile, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return false;
     LoadConfig();
     g_configChanged = true;
     if (loggingJustEnabled) {
@@ -539,24 +581,105 @@ bool SaveConfig(const PipeMessage& input) {
     return true;
 }
 
+bool PipeReadExact(HANDLE pipe, void* buffer, DWORD size, HANDLE ioEvent, DWORD timeoutMs, bool allowMoreData, DWORD* outBytes) {
+    OVERLAPPED ov{};
+    ov.hEvent = ioEvent;
+    ResetEvent(ioEvent);
+    DWORD bytes = 0;
+    BOOL ok = ReadFile(pipe, buffer, size, &bytes, &ov);
+    if (!ok) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_MORE_DATA && allowMoreData) {
+            if (outBytes) *outBytes = bytes;
+            return bytes == size;
+        }
+        if (err != ERROR_IO_PENDING) return false;
+        HANDLE waits[2] = { g_stopEvent, ioEvent };
+        const DWORD waitRes = WaitForMultipleObjects(2, waits, FALSE, timeoutMs);
+        if (waitRes != WAIT_OBJECT_0 + 1) {
+            CancelIoEx(pipe, &ov);
+            GetOverlappedResult(pipe, &ov, &bytes, TRUE);
+            return false;
+        }
+        ok = GetOverlappedResult(pipe, &ov, &bytes, FALSE);
+        if (!ok && !(allowMoreData && GetLastError() == ERROR_MORE_DATA)) return false;
+    }
+    if (outBytes) *outBytes = bytes;
+    return bytes == size;
+}
+
+bool PipeWriteExact(HANDLE pipe, const void* buffer, DWORD size, HANDLE ioEvent, DWORD timeoutMs) {
+    OVERLAPPED ov{};
+    ov.hEvent = ioEvent;
+    ResetEvent(ioEvent);
+    DWORD bytes = 0;
+    BOOL ok = WriteFile(pipe, buffer, size, &bytes, &ov);
+    if (!ok) {
+        if (GetLastError() != ERROR_IO_PENDING) return false;
+        HANDLE waits[2] = { g_stopEvent, ioEvent };
+        const DWORD waitRes = WaitForMultipleObjects(2, waits, FALSE, timeoutMs);
+        if (waitRes != WAIT_OBJECT_0 + 1) {
+            CancelIoEx(pipe, &ov);
+            GetOverlappedResult(pipe, &ov, &bytes, TRUE);
+            return false;
+        }
+        if (!GetOverlappedResult(pipe, &ov, &bytes, FALSE)) return false;
+    }
+    return bytes == size;
+}
+
 DWORD WINAPI PipeThread(void*) {
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)", SDDL_REVISION_1, &descriptor, nullptr)) return 1;
     SECURITY_ATTRIBUTES attributes{ sizeof(attributes), descriptor, FALSE };
+    HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ioEvent) {
+        LocalFree(descriptor);
+        return 1;
+    }
+
     while (WaitForSingleObject(g_stopEvent, 0) != WAIT_OBJECT_0) {
-        HANDLE pipe = CreateNamedPipeW(kPipeName, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1, sizeof(PipeMessage), sizeof(PipeMessage), 1000, descriptor ? &attributes : nullptr);
-        if (pipe == INVALID_HANDLE_VALUE) { Sleep(1000); continue; }
-        BOOL connected = ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED;
-        if (connected) {
+        HANDLE pipe = CreateNamedPipeW(kPipeName,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES, sizeof(PipeMessage), sizeof(PipeMessage), 1000, descriptor ? &attributes : nullptr);
+        if (pipe == INVALID_HANDLE_VALUE) {
+            if (WaitForSingleObject(g_stopEvent, 500) == WAIT_OBJECT_0) break;
+            continue;
+        }
+
+        OVERLAPPED connectOv{};
+        connectOv.hEvent = ioEvent;
+        ResetEvent(ioEvent);
+        BOOL connected = ConnectNamedPipe(pipe, &connectOv);
+        if (!connected) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_PIPE_CONNECTED) {
+                connected = TRUE;
+            } else if (err == ERROR_IO_PENDING) {
+                HANDLE waits[2] = { g_stopEvent, ioEvent };
+                const DWORD waitRes = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (waitRes == WAIT_OBJECT_0 + 1) {
+                    DWORD transferred = 0;
+                    connected = GetOverlappedResult(pipe, &connectOv, &transferred, FALSE);
+                } else {
+                    CancelIoEx(pipe, &connectOv);
+                    DWORD transferred = 0;
+                    GetOverlappedResult(pipe, &connectOv, &transferred, TRUE);
+                }
+            }
+        }
+
+        if (connected && WaitForSingleObject(g_stopEvent, 0) != WAIT_OBJECT_0) {
             try {
                 PipeMessage request{}, response{};
                 DWORD bytes = 0;
-                BOOL readOk = ReadFile(pipe, &request, kHeaderSize, &bytes, nullptr);
-                bool valid = (readOk || GetLastError() == ERROR_MORE_DATA) && bytes == kHeaderSize && request.magic == kProtocolMagic;
+                bool valid = PipeReadExact(pipe, &request, kHeaderSize, ioEvent, 2000, true, &bytes) &&
+                    request.magic == kProtocolMagic;
                 if (valid && request.action == PipeAction::Configure) {
                     DWORD remaining = sizeof(request) - kHeaderSize, received = 0;
-                    valid = ReadFile(pipe, reinterpret_cast<BYTE*>(&request) + kHeaderSize, remaining, &received, nullptr) && received == remaining;
+                    valid = PipeReadExact(pipe, reinterpret_cast<BYTE*>(&request) + kHeaderSize,
+                        remaining, ioEvent, 2000, false, &received);
                 }
                 if (valid) {
                     bool saved = true;
@@ -598,22 +721,28 @@ DWORD WINAPI PipeThread(void*) {
                     response.processCount = g_managedCount.load();
                     response.foregroundPid = saved ? 1 : 0;
                     DWORD responseSize = request.action == PipeAction::Foreground ? kHeaderSize : sizeof(response);
-                    WriteFile(pipe, &response, responseSize, &bytes, nullptr);
+                    PipeWriteExact(pipe, &response, responseSize, ioEvent, 2000);
                 }
             } catch (...) {
             }
+            FlushFileBuffers(pipe);
+            DisconnectNamedPipe(pipe);
         }
-        FlushFileBuffers(pipe);
-        DisconnectNamedPipe(pipe);
         CloseHandle(pipe);
     }
+
+    CloseHandle(ioEvent);
     if (descriptor) LocalFree(descriptor);
     return 0;
 }
 
 void WINAPI ProcessTraceEvent(PEVENT_RECORD eventRecord) {
     if (eventRecord && eventRecord->EventHeader.EventDescriptor.Id == 1 && g_processEvent) {
-        SetEvent(g_processEvent);
+        std::lock_guard guard(g_traceDebounceLock);
+        if (energystar::core::ShouldProcessDebouncedEvent(
+                GetTickCount64(), g_lastProcessEventMs, energystar::core::kDefaultProcessEventDebounceMs)) {
+            SetEvent(g_processEvent);
+        }
     }
 }
 
@@ -733,7 +862,9 @@ void LaunchAgents() {
         if (DuplicateTokenEx(token, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &primary)) {
             wchar_t module[MAX_PATH]{}; GetModuleFileNameW(nullptr, module, MAX_PATH);
             std::wstring commandLine = L"\"" + std::wstring(module) + L"\" --agent";
-            STARTUPINFOW startup{ sizeof(startup) }; PROCESS_INFORMATION process{};
+            STARTUPINFOW startup{ sizeof(startup) };
+            startup.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
+            PROCESS_INFORMATION process{};
             LPVOID environment = nullptr;
             CreateEnvironmentBlock(&environment, primary, FALSE);
             if (CreateProcessAsUserW(primary, module, commandLine.data(), nullptr, nullptr, FALSE,
@@ -804,10 +935,13 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
     DWORD waitResult;
     do {
         waitResult = WaitForMultipleObjects(eventCount, events, FALSE, 5000);
+        if (waitResult == WAIT_OBJECT_0) break;
         const bool foregroundEvent = waitResult == WAIT_OBJECT_0 + 1;
-        try {
-            LaunchAgents();
-        } catch (...) {
+        if (waitResult == WAIT_TIMEOUT) {
+            try {
+                LaunchAgents();
+            } catch (...) {
+            }
         }
         SYSTEM_POWER_STATUS power{}; GetSystemPowerStatus(&power);
         const bool hasBattery = HasSystemBattery();

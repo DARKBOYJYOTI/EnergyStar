@@ -11,6 +11,8 @@
 #include <algorithm>
 
 #include "Resource.h"
+#include "Version.h"
+#include "../Core/Core.h"
 #include "../Shared/Protocol.h"
 #include "../App.h"
 
@@ -426,7 +428,7 @@ const wchar_t kHelpText[] =
     L"• You can Install, Start, Stop, or Remove the service at any time from the Power or Settings tab.";
 
 const wchar_t kAboutText[] =
-    L"EnergyStar 2.0.0\r\n"
+    L"EnergyStar " ENERGYSTAR_VERSION_W L"\r\n"
     L"Native Windows Efficiency, Battery & Desktop Responsiveness Optimizer\r\n\r\n"
     L"Made with ❤️ by darkboyjyoti\r\n\r\n"
     L"PROJECT REPOSITORY:\r\n"
@@ -530,17 +532,18 @@ bool BrowseApplication(HWND owner) {
             L"EnergyStar", MB_ICONWARNING | MB_OK);
         return false;
     }
-    if (std::find(g_exclusions.begin(), g_exclusions.end(), path) != g_exclusions.end()) return false;
+    if (energystar::core::HasDuplicatePathIgnoreCase(g_exclusions, path)) return false;
     g_exclusions.emplace_back(path);
     return true;
 }
 
-void RemoveSelected(HWND page) {
+bool RemoveSelected(HWND page) {
     HWND list = GetDlgItem(page, IDC_LIST);
     const int selected = static_cast<int>(SendMessageW(list, LB_GETCURSEL, 0, 0));
-    if (selected < 0 || selected >= static_cast<int>(g_exclusions.size())) return;
+    if (selected < 0 || selected >= static_cast<int>(g_exclusions.size())) return false;
     g_exclusions.erase(g_exclusions.begin() + selected);
     RefreshList(page);
+    return true;
 }
 
 void RemoveSheetHelp(HWND sheet) {
@@ -637,8 +640,9 @@ INT_PTR CALLBACK PageProc(HWND page, UINT message, WPARAM wParam, LPARAM lParam,
             }
             return TRUE;
         case IDC_REMOVE:
-            RemoveSelected(page);
-            PropSheet_Changed(GetParent(page), page);
+            if (RemoveSelected(page)) {
+                PropSheet_Changed(GetParent(page), page);
+            }
             return TRUE;
         case IDC_POWER_ACTION: {
             ServiceState state = QueryEnergyStarServiceState();
@@ -665,6 +669,9 @@ INT_PTR CALLBACK PageProc(HWND page, UINT message, WPARAM wParam, LPARAM lParam,
             if (state == ServiceState::NotInstalled) {
                 if (RunElevatedCommand(page, L"--install")) {
                     MessageBoxW(page, L"EnergyStar service installed and started successfully.", L"EnergyStar", MB_OK | MB_ICONINFORMATION);
+                    Sleep(250);
+                    LoadSettings();
+                    CheckDlgButton(page, IDC_LOGGING, g_logging ? BST_CHECKED : BST_UNCHECKED);
                 } else {
                     MessageBoxW(page, L"Failed to install EnergyStar service. Administrator rights are required.", L"EnergyStar", MB_OK | MB_ICONWARNING);
                 }
@@ -683,17 +690,21 @@ INT_PTR CALLBACK PageProc(HWND page, UINT message, WPARAM wParam, LPARAM lParam,
         }
         case IDC_SERVICE_TOGGLE: {
             ServiceState state = QueryEnergyStarServiceState();
+            bool started = false;
             if (state == ServiceState::Running) {
                 if (!StopEnergyStarService()) {
                     RunElevatedCommand(page, L"--stop");
                 }
             } else if (state == ServiceState::Stopped) {
-                if (!StartEnergyStarService()) {
-                    RunElevatedCommand(page, L"--start");
-                }
+                started = StartEnergyStarService() || RunElevatedCommand(page, L"--start");
             }
             Sleep(250);
-            RefreshStatus();
+            if (started) {
+                LoadSettings();
+                CheckDlgButton(page, IDC_LOGGING, g_logging ? BST_CHECKED : BST_UNCHECKED);
+            } else {
+                RefreshStatus();
+            }
             UpdateServiceUi(page);
             return TRUE;
         }

@@ -1,0 +1,230 @@
+#include "Core.h"
+#include <algorithm>
+#include <cstring>
+#include <cwchar>
+#include <unordered_set>
+
+namespace energystar::core {
+
+const wchar_t* ExtractFileName(const wchar_t* path) {
+    if (!path) return L"";
+    const wchar_t* lastBackslash = wcsrchr(path, L'\\');
+    const wchar_t* lastSlash = wcsrchr(path, L'/');
+    const wchar_t* sep = lastBackslash;
+    if (lastSlash && (!sep || lastSlash > sep)) sep = lastSlash;
+    return sep ? (sep + 1) : path;
+}
+
+bool IsBypassProcessName(const wchar_t* processName) {
+    if (!processName || processName[0] == L'\0') return true;
+    static constexpr const wchar_t* kBypass[] = {
+        L"EnergyStar.exe", L"EnergyStar.Service.exe", L"EnergyStar.Agent.exe",
+        L"explorer.exe", L"dwm.exe", L"taskmgr.exe", L"procmon.exe", L"procmon64.exe",
+        L"msedge.exe", L"WebViewHost.exe", L"ApplicationFrameHost.exe", L"Widgets.exe",
+        L"ShellExperienceHost.exe", L"StartMenuExperienceHost.exe", L"SearchHost.exe",
+        L"sihost.exe", L"fontdrvhost.exe", L"LockApp.exe", L"TabTip.exe", L"ChsIME.exe",
+        L"TextInputHost.exe", L"ctfmon.exe", L"csrss.exe", L"smss.exe", L"svchost.exe",
+        L"WUDFRd.exe", L"firefox.exe",
+        // Audio isolation and audio APO services: throttling causes crackling and dropouts.
+        L"audiodg.exe", L"RtkAudUService64.exe",
+        L"Nahimic3.exe", L"NahimicAPO4Volume.exe", L"NahimicNotifSys.exe",
+        L"NahimicSvc32.exe", L"NahimicSvc64.exe"
+    };
+    for (const wchar_t* item : kBypass) {
+        if (_wcsicmp(processName, item) == 0) return true;
+    }
+    return false;
+}
+
+bool PreferBelowNormalPriorityName(const wchar_t* processName) {
+    if (!processName || processName[0] == L'\0') return false;
+    static constexpr const wchar_t* kSafeBackground[] = {
+        L"RuntimeBroker.exe", L"taskhostw.exe", L"ShellHost.exe", L"dllhost.exe",
+        L"igfxEM.exe", L"IGCC.exe", L"IGCCTray.exe"
+    };
+    for (const wchar_t* item : kSafeBackground) {
+        if (_wcsicmp(processName, item) == 0) return true;
+    }
+    return false;
+}
+
+bool IsPathExcluded(const wchar_t* imagePath, const std::vector<std::wstring>& userExclusions) {
+    if (!imagePath || imagePath[0] == L'\0') return true;
+    for (const auto& entry : userExclusions) {
+        if (_wcsicmp(imagePath, entry.c_str()) == 0) return true;
+    }
+    return IsBypassProcessName(ExtractFileName(imagePath));
+}
+
+bool ValidateWhitelistPath(const wchar_t* path) {
+    if (!path || path[0] == L'\0') return false;
+    const size_t len = wcsnlen(path, kPathChars);
+    if (len == 0 || len >= kPathChars) return false;
+    // Require either drive-rooted (C:\...) or UNC (\\server\share\...) absolute path.
+    const bool isDrivePath = len >= 3 &&
+        ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) &&
+        path[1] == L':' && path[2] == L'\\';
+    const bool isUncPath = len >= 5 && path[0] == L'\\' && path[1] == L'\\';
+    if (!isDrivePath && !isUncPath) return false;
+    const wchar_t* extension = wcsrchr(path, L'.');
+    if (!extension || _wcsicmp(extension, L".exe") != 0) return false;
+    return true;
+}
+
+bool HasDuplicatePathIgnoreCase(const std::vector<std::wstring>& list, const std::wstring& candidate) {
+    for (const auto& item : list) {
+        if (_wcsicmp(item.c_str(), candidate.c_str()) == 0) return true;
+    }
+    return false;
+}
+
+std::vector<DWORD> GetDescendants(DWORD root, const std::unordered_map<DWORD, std::vector<DWORD>>& children) {
+    std::vector<DWORD> result;
+    std::vector<DWORD> pending{ root };
+    std::unordered_set<DWORD> visited{ root };
+    for (size_t i = 0; i < pending.size(); ++i) {
+        auto found = children.find(pending[i]);
+        if (found == children.end()) continue;
+        for (DWORD child : found->second) {
+            if (visited.insert(child).second) {
+                result.push_back(child);
+                pending.push_back(child);
+            }
+        }
+    }
+    return result;
+}
+
+std::wstring Utf8ToWide(std::string_view utf8) {
+    if (utf8.empty()) return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring wide(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), needed);
+    return wide;
+}
+
+std::string WideToUtf8(std::wstring_view wide) {
+    if (wide.empty()) return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string utf8(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(), needed, nullptr, nullptr);
+    return utf8;
+}
+
+namespace {
+std::string_view StripUtf8Bom(std::string_view input) {
+    if (input.size() >= 3 &&
+        static_cast<unsigned char>(input[0]) == 0xEF &&
+        static_cast<unsigned char>(input[1]) == 0xBB &&
+        static_cast<unsigned char>(input[2]) == 0xBF) {
+        input.remove_prefix(3);
+    }
+    return input;
+}
+
+std::string_view TrimLine(std::string_view line) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
+        line.remove_suffix(1);
+    }
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+        line.remove_prefix(1);
+    }
+    return line;
+}
+} // namespace
+
+void ParseConfigText(std::string_view utf8Content, bool hasBattery, PowerMode& mode, DWORD& logging) {
+    logging = 0;
+    mode = hasBattery ? PowerMode::Automatic : PowerMode::AlwaysOn;
+    utf8Content = StripUtf8Bom(utf8Content);
+
+    size_t pos = 0;
+    while (pos < utf8Content.size()) {
+        size_t end = utf8Content.find('\n', pos);
+        if (end == std::string_view::npos) end = utf8Content.size();
+        std::string_view line = TrimLine(utf8Content.substr(pos, end - pos));
+        if (line == "mode=always") mode = PowerMode::AlwaysOn;
+        else if (line == "mode=off") mode = PowerMode::Off;
+        else if (line == "mode=auto") mode = PowerMode::Automatic;
+        else if (line == "log=on") logging = 1;
+        else if (line == "log=off") logging = 0;
+        pos = (end < utf8Content.size()) ? (end + 1) : utf8Content.size();
+    }
+
+    if (!hasBattery && mode == PowerMode::Automatic) {
+        mode = PowerMode::AlwaysOn;
+    }
+}
+
+std::string FormatConfigText(PowerMode mode, DWORD logging, bool hasBattery) {
+    PowerMode effective = mode;
+    if (!hasBattery && effective == PowerMode::Automatic) {
+        effective = PowerMode::AlwaysOn;
+    }
+    std::string out = "mode=";
+    out += (effective == PowerMode::Off ? "off" : effective == PowerMode::AlwaysOn ? "always" : "auto");
+    out += "\nlog=";
+    out += (logging ? "on" : "off");
+    out += "\n";
+    return out;
+}
+
+std::vector<std::wstring> ParseWhitelistText(std::string_view utf8Content) {
+    std::vector<std::wstring> results;
+    utf8Content = StripUtf8Bom(utf8Content);
+
+    size_t pos = 0;
+    while (pos < utf8Content.size() && results.size() < kMaxExclusions) {
+        size_t end = utf8Content.find('\n', pos);
+        if (end == std::string_view::npos) end = utf8Content.size();
+        std::string_view line = TrimLine(utf8Content.substr(pos, end - pos));
+        if (!line.empty()) {
+            std::wstring wide = Utf8ToWide(line);
+            if (!wide.empty() && ValidateWhitelistPath(wide.c_str()) &&
+                !HasDuplicatePathIgnoreCase(results, wide)) {
+                results.push_back(std::move(wide));
+            }
+        }
+        pos = (end < utf8Content.size()) ? (end + 1) : utf8Content.size();
+    }
+    return results;
+}
+
+std::string FormatWhitelistText(const std::vector<std::wstring>& paths) {
+    std::string out;
+    size_t count = 0;
+    for (const auto& path : paths) {
+        if (count >= kMaxExclusions) break;
+        if (!ValidateWhitelistPath(path.c_str())) continue;
+        out += WideToUtf8(path);
+        out += '\n';
+        ++count;
+    }
+    return out;
+}
+
+DWORD ComputeBoostPriority(DWORD currentPriority, bool isManaged, DWORD savedOriginalPriority) {
+    if (!isManaged) return 0;
+    if (savedOriginalPriority == 0) return NORMAL_PRIORITY_CLASS;
+    if (savedOriginalPriority == IDLE_PRIORITY_CLASS || savedOriginalPriority == BELOW_NORMAL_PRIORITY_CLASS) {
+        return NORMAL_PRIORITY_CLASS;
+    }
+    if (currentPriority == savedOriginalPriority) return 0;
+    return savedOriginalPriority;
+}
+
+bool ShouldProcessDebouncedEvent(ULONGLONG nowMs, ULONGLONG& lastEventMs, ULONGLONG minIntervalMs) {
+    if (lastEventMs == 0 || nowMs < lastEventMs || (nowMs - lastEventMs) >= minIntervalMs) {
+        lastEventMs = nowMs;
+        return true;
+    }
+    return false;
+}
+
+bool ShouldRotateLog(ULONGLONG currentSizeBytes, ULONGLONG maxSizeBytes) {
+    return maxSizeBytes > 0 && currentSizeBytes >= maxSizeBytes;
+}
+
+} // namespace energystar::core
