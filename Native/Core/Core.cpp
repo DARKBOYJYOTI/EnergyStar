@@ -227,4 +227,57 @@ bool ShouldRotateLog(ULONGLONG currentSizeBytes, ULONGLONG maxSizeBytes) {
     return maxSizeBytes > 0 && currentSizeBytes >= maxSizeBytes;
 }
 
+bool PipeReadMessage(HANDLE pipe, void* buffer, DWORD maxSize, HANDLE stopEvent, HANDLE ioEvent, DWORD timeoutMs, DWORD& outBytes) {
+    outBytes = 0;
+    OVERLAPPED ov{};
+    ov.hEvent = ioEvent;
+    ResetEvent(ioEvent);
+
+    // Passing nullptr for lpNumberOfBytesRead is the standard Win32 pattern for FILE_FLAG_OVERLAPPED;
+    // the transferred byte count is always retrieved via GetOverlappedResult.
+    BOOL ok = ReadFile(pipe, buffer, maxSize, nullptr, &ov);
+    if (!ok) {
+        if (GetLastError() != ERROR_IO_PENDING) return false;
+        HANDLE waits[2] = { stopEvent, ioEvent };
+        const DWORD waitCount = stopEvent ? 2 : 1;
+        HANDLE* waitHandles = stopEvent ? waits : &ioEvent;
+        const DWORD waitRes = WaitForMultipleObjects(waitCount, waitHandles, FALSE, timeoutMs);
+        const DWORD expectedIo = stopEvent ? (WAIT_OBJECT_0 + 1) : WAIT_OBJECT_0;
+        if (waitRes != expectedIo) {
+            CancelIoEx(pipe, &ov);
+            DWORD ignored = 0;
+            GetOverlappedResult(pipe, &ov, &ignored, TRUE);
+            return false;
+        }
+    }
+    DWORD bytes = 0;
+    if (!GetOverlappedResult(pipe, &ov, &bytes, FALSE)) return false;
+    outBytes = bytes;
+    return true;
+}
+
+bool PipeWriteMessage(HANDLE pipe, const void* buffer, DWORD size, HANDLE stopEvent, HANDLE ioEvent, DWORD timeoutMs) {
+    OVERLAPPED ov{};
+    ov.hEvent = ioEvent;
+    ResetEvent(ioEvent);
+
+    BOOL ok = WriteFile(pipe, buffer, size, nullptr, &ov);
+    if (!ok) {
+        if (GetLastError() != ERROR_IO_PENDING) return false;
+        HANDLE waits[2] = { stopEvent, ioEvent };
+        const DWORD waitCount = stopEvent ? 2 : 1;
+        HANDLE* waitHandles = stopEvent ? waits : &ioEvent;
+        const DWORD waitRes = WaitForMultipleObjects(waitCount, waitHandles, FALSE, timeoutMs);
+        const DWORD expectedIo = stopEvent ? (WAIT_OBJECT_0 + 1) : WAIT_OBJECT_0;
+        if (waitRes != expectedIo) {
+            CancelIoEx(pipe, &ov);
+            DWORD ignored = 0;
+            GetOverlappedResult(pipe, &ov, &ignored, TRUE);
+            return false;
+        }
+    }
+    DWORD bytes = 0;
+    return GetOverlappedResult(pipe, &ov, &bytes, FALSE) && bytes == size;
+}
+
 } // namespace energystar::core

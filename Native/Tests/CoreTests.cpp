@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include "../Core/Core.h"
@@ -219,6 +220,116 @@ void TestProtocolLayout() {
     EXPECT(kHeaderSize < sizeof(PipeMessage));
 }
 
+void TestOverlappedPipeConfigureAndStatusRoundTrip() {
+    using namespace energystar::core;
+
+    const std::wstring pipeName = L"\\\\.\\pipe\\EnergyStar.UnitTest." + std::to_wstring(GetCurrentProcessId());
+    HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE serverReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    EXPECT(stopEvent != nullptr);
+    EXPECT(serverReady != nullptr);
+
+    bool serverConfigureOk = false;
+    bool serverStatusOk = false;
+
+    std::thread server([&]() {
+        HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        for (int i = 0; i < 2; ++i) {
+            HANDLE pipe = CreateNamedPipeW(pipeName.c_str(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES, sizeof(PipeMessage), sizeof(PipeMessage), 1000, nullptr);
+            if (pipe == INVALID_HANDLE_VALUE) break;
+            if (i == 0) SetEvent(serverReady);
+
+            OVERLAPPED ov{};
+            ov.hEvent = ioEvent;
+            ResetEvent(ioEvent);
+            BOOL connected = ConnectNamedPipe(pipe, &ov);
+            if (!connected) {
+                const DWORD err = GetLastError();
+                if (err == ERROR_PIPE_CONNECTED) connected = TRUE;
+                else if (err == ERROR_IO_PENDING) {
+                    HANDLE waits[2] = { stopEvent, ioEvent };
+                    if (WaitForMultipleObjects(2, waits, FALSE, 5000) == WAIT_OBJECT_0 + 1) {
+                        DWORD transferred = 0;
+                        connected = GetOverlappedResult(pipe, &ov, &transferred, FALSE);
+                    }
+                }
+            }
+            if (connected) {
+                PipeMessage req{}, resp{};
+                DWORD bytes = 0;
+                if (PipeReadMessage(pipe, &req, sizeof(req), stopEvent, ioEvent, 2000, bytes) &&
+                    bytes >= kHeaderSize && req.magic == kProtocolMagic) {
+                    if (req.action == PipeAction::Configure && bytes == sizeof(req) &&
+                        req.mode == PowerMode::AlwaysOn && req.exclusionCount == 1 &&
+                        _wcsicmp(req.exclusions[0], L"C:\\Tools\\test.exe") == 0) {
+                        serverConfigureOk = true;
+                    } else if (req.action == PipeAction::Status && bytes == kHeaderSize) {
+                        serverStatusOk = true;
+                    }
+                    resp = req;
+                    resp.foregroundPid = 1;
+                    PipeWriteMessage(pipe, &resp, sizeof(resp), stopEvent, ioEvent, 2000);
+                }
+                FlushFileBuffers(pipe);
+                DisconnectNamedPipe(pipe);
+            }
+            CloseHandle(pipe);
+        }
+        if (ioEvent) CloseHandle(ioEvent);
+    });
+
+    EXPECT(WaitForSingleObject(serverReady, 3000) == WAIT_OBJECT_0);
+
+    // 1. Send full PipeAction::Configure message (the exact payload sent by UI SaveSettings)
+    {
+        HANDLE client = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        EXPECT(client != INVALID_HANDLE_VALUE);
+        if (client != INVALID_HANDLE_VALUE) {
+            PipeMessage msg{};
+            msg.action = PipeAction::Configure;
+            msg.mode = PowerMode::AlwaysOn;
+            msg.logging = 1;
+            msg.exclusionCount = 1;
+            wcscpy_s(msg.exclusions[0], L"C:\\Tools\\test.exe");
+            DWORD written = 0, read = 0;
+            EXPECT(WriteFile(client, &msg, sizeof(msg), &written, nullptr) && written == sizeof(msg));
+            EXPECT(ReadFile(client, &msg, sizeof(msg), &read, nullptr) && read == sizeof(msg));
+            EXPECT(msg.magic == kProtocolMagic && msg.foregroundPid == 1);
+            CloseHandle(client);
+        }
+    }
+
+    // 2. Send header-only PipeAction::Status message
+    {
+        HANDLE client = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            client = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (client != INVALID_HANDLE_VALUE) break;
+            Sleep(20);
+        }
+        EXPECT(client != INVALID_HANDLE_VALUE);
+        if (client != INVALID_HANDLE_VALUE) {
+            PipeMessage msg{};
+            msg.action = PipeAction::Status;
+            DWORD written = 0, read = 0;
+            EXPECT(WriteFile(client, &msg, kHeaderSize, &written, nullptr) && written == kHeaderSize);
+            EXPECT(ReadFile(client, &msg, sizeof(msg), &read, nullptr) && read == sizeof(msg));
+            EXPECT(msg.magic == kProtocolMagic && msg.foregroundPid == 1);
+            CloseHandle(client);
+        }
+    }
+
+    server.join();
+    EXPECT(serverConfigureOk);
+    EXPECT(serverStatusOk);
+
+    CloseHandle(serverReady);
+    CloseHandle(stopEvent);
+}
+
 } // namespace
 
 int main() {
@@ -230,6 +341,7 @@ int main() {
     TestComputeBoostPriority();
     TestDebounceAndLogRotation();
     TestProtocolLayout();
+    TestOverlappedPipeConfigureAndStatusRoundTrip();
 
     if (g_failures == 0) {
         std::cout << "All EnergyStarCore unit tests passed.\n";

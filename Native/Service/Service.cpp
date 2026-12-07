@@ -581,53 +581,6 @@ bool SaveConfig(const PipeMessage& input) {
     return true;
 }
 
-bool PipeReadExact(HANDLE pipe, void* buffer, DWORD size, HANDLE ioEvent, DWORD timeoutMs, bool allowMoreData, DWORD* outBytes) {
-    OVERLAPPED ov{};
-    ov.hEvent = ioEvent;
-    ResetEvent(ioEvent);
-    DWORD bytes = 0;
-    BOOL ok = ReadFile(pipe, buffer, size, &bytes, &ov);
-    if (!ok) {
-        const DWORD err = GetLastError();
-        if (err == ERROR_MORE_DATA && allowMoreData) {
-            if (outBytes) *outBytes = bytes;
-            return bytes == size;
-        }
-        if (err != ERROR_IO_PENDING) return false;
-        HANDLE waits[2] = { g_stopEvent, ioEvent };
-        const DWORD waitRes = WaitForMultipleObjects(2, waits, FALSE, timeoutMs);
-        if (waitRes != WAIT_OBJECT_0 + 1) {
-            CancelIoEx(pipe, &ov);
-            GetOverlappedResult(pipe, &ov, &bytes, TRUE);
-            return false;
-        }
-        ok = GetOverlappedResult(pipe, &ov, &bytes, FALSE);
-        if (!ok && !(allowMoreData && GetLastError() == ERROR_MORE_DATA)) return false;
-    }
-    if (outBytes) *outBytes = bytes;
-    return bytes == size;
-}
-
-bool PipeWriteExact(HANDLE pipe, const void* buffer, DWORD size, HANDLE ioEvent, DWORD timeoutMs) {
-    OVERLAPPED ov{};
-    ov.hEvent = ioEvent;
-    ResetEvent(ioEvent);
-    DWORD bytes = 0;
-    BOOL ok = WriteFile(pipe, buffer, size, &bytes, &ov);
-    if (!ok) {
-        if (GetLastError() != ERROR_IO_PENDING) return false;
-        HANDLE waits[2] = { g_stopEvent, ioEvent };
-        const DWORD waitRes = WaitForMultipleObjects(2, waits, FALSE, timeoutMs);
-        if (waitRes != WAIT_OBJECT_0 + 1) {
-            CancelIoEx(pipe, &ov);
-            GetOverlappedResult(pipe, &ov, &bytes, TRUE);
-            return false;
-        }
-        if (!GetOverlappedResult(pipe, &ov, &bytes, FALSE)) return false;
-    }
-    return bytes == size;
-}
-
 DWORD WINAPI PipeThread(void*) {
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)", SDDL_REVISION_1, &descriptor, nullptr)) return 1;
@@ -674,12 +627,15 @@ DWORD WINAPI PipeThread(void*) {
             try {
                 PipeMessage request{}, response{};
                 DWORD bytes = 0;
-                bool valid = PipeReadExact(pipe, &request, kHeaderSize, ioEvent, 2000, true, &bytes) &&
-                    request.magic == kProtocolMagic;
-                if (valid && request.action == PipeAction::Configure) {
-                    DWORD remaining = sizeof(request) - kHeaderSize, received = 0;
-                    valid = PipeReadExact(pipe, reinterpret_cast<BYTE*>(&request) + kHeaderSize,
-                        remaining, ioEvent, 2000, false, &received);
+                bool valid = energystar::core::PipeReadMessage(
+                    pipe, &request, sizeof(request), g_stopEvent, ioEvent, 2000, bytes) &&
+                    bytes >= kHeaderSize && request.magic == kProtocolMagic;
+                if (valid) {
+                    if (request.action == PipeAction::Configure) {
+                        valid = (bytes == sizeof(request));
+                    } else {
+                        valid = (bytes == kHeaderSize);
+                    }
                 }
                 if (valid) {
                     bool saved = true;
@@ -721,7 +677,7 @@ DWORD WINAPI PipeThread(void*) {
                     response.processCount = g_managedCount.load();
                     response.foregroundPid = saved ? 1 : 0;
                     DWORD responseSize = request.action == PipeAction::Foreground ? kHeaderSize : sizeof(response);
-                    PipeWriteExact(pipe, &response, responseSize, ioEvent, 2000);
+                    energystar::core::PipeWriteMessage(pipe, &response, responseSize, g_stopEvent, ioEvent, 2000);
                 }
             } catch (...) {
             }

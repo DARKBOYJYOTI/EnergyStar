@@ -59,4 +59,11 @@ bool ShouldProcessDebouncedEvent(ULONGLONG nowMs, ULONGLONG& lastEventMs, ULONGL
 // Returns true when the log file size has reached or exceeded `maxSizeBytes`.
 bool ShouldRotateLog(ULONGLONG currentSizeBytes, ULONGLONG maxSizeBytes);
 
+// Reads a single complete message from an overlapped message-mode named pipe.
+// Returns true on success and stores the byte count in `outBytes`.
+bool PipeReadMessage(HANDLE pipe, void* buffer, DWORD maxSize, HANDLE stopEvent, HANDLE ioEvent, DWORD timeoutMs, DWORD& outBytes);
+
+// Writes a single complete message to an overlapped named pipe.
+bool PipeWriteMessage(HANDLE pipe, const void* buffer, DWORD size, HANDLE stopEvent, HANDLE ioEvent, DWORD timeoutMs);
+
 } // namespace energystar::core
