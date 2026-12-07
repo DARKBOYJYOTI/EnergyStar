@@ -24,7 +24,7 @@ add_compile_definitions(
   NOMINMAX
   _WIN32_WINNT=0x0A00
 )
-add_compile_options(/W4 /EHsc /utf-8 $<$<CONFIG:Release>:/O1 /Os /Gy /Gw>)
+add_compile_options(/W4 /EHsc /utf-8 "$<$<CONFIG:Release>:/O1;/Os;/Gy;/Gw>")
 
 set(ICON_FILE "${CMAKE_SOURCE_DIR}/../Assets/EnergyStar.ico")
 configure_file(Shared/Version.h.in "${CMAKE_BINARY_DIR}/Version.h" @ONLY)
