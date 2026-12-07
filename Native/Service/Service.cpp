@@ -516,6 +516,17 @@ void ScanProcesses() {
         if (!sameProcess) { it = g_managed.erase(it); g_managedCount = static_cast<DWORD>(g_managed.size()); continue; }
         ++it;
     }
+    const DWORD throttleDelaySec = g_throttleDelaySec.load();
+    const ULONGLONG nowMs = GetTickCount64();
+    for (auto it = g_backgroundSince.begin(); it != g_backgroundSince.end();) {
+        DWORD sessionId = 0;
+        if (!ProcessIdToSessionId(it->first, &sessionId) ||
+            energystar::core::IsBackgroundDelayElapsed(it->second, nowMs, throttleDelaySec)) {
+            it = g_backgroundSince.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void ApplyForegroundChanges() {

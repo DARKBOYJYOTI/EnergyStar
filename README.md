@@ -37,7 +37,8 @@ Available as both a **standalone single-executable portable build** and a **guid
 ## Features
 
 - **Foreground Smoothness & Desktop Responsiveness**: Boosts active foreground applications with full CPU performance and immediate priority while reducing background contention.
-- **Dynamic EcoQoS**: Throttles inactive background applications into Windows Efficiency Mode to reduce CPU load and heat.
+- **Startup Grace & Background Throttle Delay**: Configurable 7-second default grace period on app launch and switch delay (On / Off / Custom 1–60 sec + Reset Defaults in Settings) for stutter-free multitasking.
+- **Dynamic EcoQoS**: Throttles inactive background applications into Windows Efficiency Mode to reduce CPU load and heat, with built-in audio/input protection.
 - **Adaptive Power Modes**: Auto (battery only on laptops), Always on (default on desktop systems for maximum responsiveness), or Off.
 - **Smart Whitelist**: Keep selected apps running at unrestricted speed. Add executables or Start Menu shortcuts (`.lnk`) directly.
 - **Single Native Binary**: UI, background service, and session event agent are hosted in a single lightweight C++ binary with no dependencies or runtimes.
