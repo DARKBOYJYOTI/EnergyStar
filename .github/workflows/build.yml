@@ -170,7 +170,14 @@ jobs:
               $releaseExists = $false
           }
 
-          $files = (Get-ChildItem -Path release-assets/*.exe).FullName
+          $files = @(Get-ChildItem -Path release-assets/*.exe | Sort-Object Name)
+          $checksumLines = foreach ($f in $files) {
+              $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($f.Name)"
+          }
+          $checksumFile = Join-Path (Resolve-Path release-assets).Path 'SHA256SUMS.txt'
+          $checksumLines | Set-Content -Path $checksumFile -Encoding ascii
+          $uploadFiles = @($files.FullName) + @($checksumFile)
 
           if ($releaseExists) {
               Write-Host "Updating existing release $tag..."
@@ -179,12 +186,12 @@ jobs:
               } else {
                   gh release edit $tag --title "EnergyStar $tag" --notes-file release-notes.md
               }
-              gh release upload $tag $files --clobber
+              gh release upload $tag $uploadFiles --clobber
           } else {
               Write-Host "Creating new release $tag..."
               if ($isPrerelease) {
-                  gh release create $tag --title "EnergyStar $tag" --notes-file release-notes.md --prerelease --target $env:COMMIT_SHA $files
+                  gh release create $tag --title "EnergyStar $tag" --notes-file release-notes.md --prerelease --target $env:COMMIT_SHA $uploadFiles
               } else {
-                  gh release create $tag --title "EnergyStar $tag" --notes-file release-notes.md --target $env:COMMIT_SHA $files
+                  gh release create $tag --title "EnergyStar $tag" --notes-file release-notes.md --target $env:COMMIT_SHA $uploadFiles
               }
           }

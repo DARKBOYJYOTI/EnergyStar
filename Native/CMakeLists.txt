@@ -24,7 +24,7 @@ add_compile_definitions(
   NOMINMAX
   _WIN32_WINNT=0x0A00
 )
-add_compile_options(/W4 /EHsc /utf-8 "$<$<CONFIG:Release>:/O1;/Os;/Gy;/Gw>")
+add_compile_options(/W4 /EHsc /utf-8 "$<$<CONFIG:Release>:/O2;/guard:cf>")
 
 set(ICON_FILE "${CMAKE_SOURCE_DIR}/../Assets/EnergyStar.ico")
 configure_file(Shared/Version.h.in "${CMAKE_BINARY_DIR}/Version.h" @ONLY)
@@ -46,12 +46,11 @@ add_executable(EnergyStar WIN32
 )
 target_link_libraries(EnergyStar PRIVATE EnergyStarCore Comctl32 Shell32 Ole32 Advapi32 Wtsapi32 Userenv)
 target_include_directories(EnergyStar PRIVATE "${CMAKE_BINARY_DIR}")
-target_link_options(EnergyStar PRIVATE /MANIFEST:NO /OPT:REF /OPT:ICF)
+target_link_options(EnergyStar PRIVATE /MANIFEST:NO /OPT:REF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA "$<$<CONFIG:Release>:/GUARD:CF>")
 
 set_target_properties(EnergyStar PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
   RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/bin"
-  INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE
 )
 
 include(CTest)

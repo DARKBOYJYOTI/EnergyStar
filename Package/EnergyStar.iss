@@ -21,8 +21,8 @@ UninstallDisplayIcon={app}\EnergyStar.exe
 SetupIconFile=..\Assets\EnergyStar.ico
 OutputDir={#OutputDir}
 OutputBaseFilename=EnergyStar-Setup-win-{#AppArch}
-Compression=lzma2/ultra64
-SolidCompression=yes
+Compression=lzma2
+SolidCompression=no
 PrivilegesRequired=admin
 #if AppArch == "ARM64"
 ArchitecturesAllowed=arm64
@@ -55,7 +55,7 @@ Filename: "{app}\EnergyStar.exe"; Parameters: "--install"; Flags: runhidden wait
 Filename: "{app}\EnergyStar.exe"; Description: "Launch EnergyStar"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
-Filename: "{cmd}"; Parameters: "/c net stop EnergyStarService >nul 2>&1"; Flags: runhidden waituntilterminated; RunOnceId: "StopEnergyStarService"
+Filename: "{app}\EnergyStar.exe"; Parameters: "--stop"; Flags: runhidden waituntilterminated; RunOnceId: "StopEnergyStarService"
 Filename: "{app}\EnergyStar.exe"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveEnergyStarService"
 
 [UninstallDelete]
@@ -64,38 +64,29 @@ Type: files; Name: "{app}\EnergyStar.Agent.exe"
 Type: files; Name: "{app}\EnergyStar.installed"
 
 [Code]
-procedure StopEnergyStarServiceAndProcesses();
+procedure StopEnergyStarServiceGracefully();
 var
+  ExePath: String;
   ResultCode: Integer;
 begin
-  // Give the service a clean stop first so it can restore EcoQoS and process priorities.
-  Exec(ExpandConstant('{cmd}'), '/c net stop EnergyStarService >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(500);
-  // Only terminate lingering UI/agent instances after the service has exited.
-  Exec(ExpandConstant('{cmd}'), '/c taskkill /F /IM EnergyStar.exe >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(300);
-end;
-
-function InitializeSetup(): Boolean;
-begin
-  StopEnergyStarServiceAndProcesses();
-  Result := True;
+  // Ask the installed binary to stop the service cleanly so EcoQoS and priorities are restored
+  // without spawning cmd.exe or taskkill.exe.
+  ExePath := ExpandConstant('{app}\EnergyStar.exe');
+  if FileExists(ExePath) then
+  begin
+    Exec(ExePath, '--stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(500);
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
-    StopEnergyStarServiceAndProcesses();
-end;
-
-function InitializeUninstall(): Boolean;
-begin
-  StopEnergyStarServiceAndProcesses();
-  Result := True;
+    StopEnergyStarServiceGracefully();
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
-    StopEnergyStarServiceAndProcesses();
+    StopEnergyStarServiceGracefully();
 end;
