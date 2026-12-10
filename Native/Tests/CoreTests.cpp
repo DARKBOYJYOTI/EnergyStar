@@ -200,10 +200,17 @@ void TestBypassAndPriorityPolicies() {
     EXPECT(IsBypassProcessName(L"audiodg.exe"));
     EXPECT(IsBypassProcessName(L"AUDIODG.EXE"));
     EXPECT(IsBypassProcessName(L"TextInputHost.exe"));
-    EXPECT(IsBypassProcessName(L"Nahimic3.exe"));
-    EXPECT(IsBypassProcessName(L"RtkAudUService64.exe"));
     EXPECT(IsBypassProcessName(L"explorer.exe"));
     EXPECT(IsBypassProcessName(L"EnergyStar.exe"));
+    EXPECT(!IsBypassProcessName(L"Nahimic3.exe"));
+    EXPECT(!IsBypassProcessName(L"RtkAudUService64.exe"));
+    EXPECT(!IsBypassProcessName(L"ChsIME.exe"));
+    EXPECT(!IsBypassProcessName(L"WebViewHost.exe"));
+    EXPECT(!IsBypassProcessName(L"SearchHost.exe"));
+    EXPECT(!IsBypassProcessName(L"taskmgr.exe"));
+    EXPECT(!IsBypassProcessName(L"StartMenuExperienceHost.exe"));
+    EXPECT(!IsBypassProcessName(L"LockApp.exe"));
+    EXPECT(!IsBypassProcessName(L"TabTip.exe"));
     EXPECT(!IsBypassProcessName(L"EnergyStar.Service.exe"));
     EXPECT(!IsBypassProcessName(L"EnergyStar.Agent.exe"));
     EXPECT(!IsBypassProcessName(L"msedge.exe"));
@@ -215,6 +222,11 @@ void TestBypassAndPriorityPolicies() {
     // Safe background helpers get BELOW_NORMAL
     EXPECT(PreferBelowNormalPriorityName(L"RuntimeBroker.exe"));
     EXPECT(PreferBelowNormalPriorityName(L"taskhostw.exe"));
+    EXPECT(PreferBelowNormalPriorityName(L"StartMenuExperienceHost.exe"));
+    EXPECT(PreferBelowNormalPriorityName(L"ShellExperienceHost.exe"));
+    EXPECT(PreferBelowNormalPriorityName(L"ApplicationFrameHost.exe"));
+    EXPECT(PreferBelowNormalPriorityName(L"LockApp.exe"));
+    EXPECT(PreferBelowNormalPriorityName(L"TabTip.exe"));
     EXPECT(!PreferBelowNormalPriorityName(L"audiodg.exe"));
     EXPECT(!PreferBelowNormalPriorityName(L"notepad.exe"));
 

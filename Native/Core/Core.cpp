@@ -19,16 +19,13 @@ bool IsBypassProcessName(const wchar_t* processName) {
     if (!processName || processName[0] == L'\0') return true;
     static constexpr const wchar_t* kBypass[] = {
         L"EnergyStar.exe",
-        L"explorer.exe", L"dwm.exe", L"taskmgr.exe",
-        L"WebViewHost.exe", L"ApplicationFrameHost.exe",
-        L"ShellExperienceHost.exe", L"StartMenuExperienceHost.exe", L"SearchHost.exe",
-        L"sihost.exe", L"fontdrvhost.exe", L"LockApp.exe", L"TabTip.exe", L"ChsIME.exe",
-        L"TextInputHost.exe", L"ctfmon.exe", L"csrss.exe", L"smss.exe", L"svchost.exe",
-        L"WUDFRd.exe",
-        // Audio isolation and audio APO services: throttling causes crackling and dropouts.
-        L"audiodg.exe", L"RtkAudUService64.exe",
-        L"Nahimic3.exe", L"NahimicAPO4Volume.exe", L"NahimicNotifSys.exe",
-        L"NahimicSvc32.exe", L"NahimicSvc64.exe"
+        // Core Windows desktop compositor, shell, font, and text input hosts.
+        L"explorer.exe", L"dwm.exe", L"sihost.exe", L"fontdrvhost.exe",
+        L"TextInputHost.exe", L"ctfmon.exe",
+        // Critical OS and user-mode driver hosts.
+        L"csrss.exe", L"smss.exe", L"svchost.exe", L"WUDFRd.exe",
+        // Windows audio isolation engine: throttling causes crackling and dropouts.
+        L"audiodg.exe"
     };
     for (const wchar_t* item : kBypass) {
         if (_wcsicmp(processName, item) == 0) return true;
@@ -40,6 +37,8 @@ bool PreferBelowNormalPriorityName(const wchar_t* processName) {
     if (!processName || processName[0] == L'\0') return false;
     static constexpr const wchar_t* kSafeBackground[] = {
         L"RuntimeBroker.exe", L"taskhostw.exe", L"ShellHost.exe", L"dllhost.exe",
+        L"StartMenuExperienceHost.exe", L"ShellExperienceHost.exe",
+        L"ApplicationFrameHost.exe", L"LockApp.exe", L"TabTip.exe",
         L"igfxEM.exe", L"IGCC.exe", L"IGCCTray.exe"
     };
     for (const wchar_t* item : kSafeBackground) {
