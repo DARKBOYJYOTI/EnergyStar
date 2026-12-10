@@ -36,6 +36,29 @@ private:
 
 DWORD g_agentSessionId = 0;
 std::vector<DWORD> g_lastAudioPids;
+bool g_audioProtectionEnabled = false;
+UINT g_idleFlagCheckTicks = 0;
+
+void UpdateAudioProtectionState(bool enabled) {
+    if (g_audioProtectionEnabled && !enabled) {
+        g_lastAudioPids.clear();
+    }
+    g_audioProtectionEnabled = enabled;
+}
+
+void QueryAudioProtectionFlag() {
+    HANDLE pipe = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) return;
+    PipeMessage message{};
+    message.action = PipeAction::Status;
+    DWORD written = 0, read = 0;
+    const BOOL ok = WriteFile(pipe, &message, kHeaderSize, &written, nullptr) && written == kHeaderSize &&
+        ReadFile(pipe, &message, sizeof(message), &read, nullptr) && read == sizeof(message);
+    CloseHandle(pipe);
+    if (ok && message.magic == kProtocolMagic) {
+        UpdateAudioProtectionState(message.expAudioProtection != 0);
+    }
+}
 
 void CollectActiveAudioPidsForRole(IMMDeviceEnumerator* enumerator, ERole role, std::vector<DWORD>& pids) {
     ComPtr<IMMDevice> device;
@@ -97,13 +120,27 @@ DWORD SendAudioPids(const std::vector<DWORD>& pids) {
             ReadFile(pipe, &request, kHeaderSize, &read, nullptr) && read == kHeaderSize;
         const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
         CloseHandle(pipe);
-        if (ok) return ERROR_SUCCESS;
+        if (ok) {
+            if (request.magic == kProtocolMagic) {
+                UpdateAudioProtectionState(request.expAudioProtection != 0);
+            }
+            return ERROR_SUCCESS;
+        }
         if (error != ERROR_PIPE_BUSY && error != ERROR_PIPE_NOT_CONNECTED) return error;
     }
     return ERROR_PIPE_BUSY;
 }
 
 void CALLBACK AudioPollTimer(HWND, UINT, UINT_PTR, DWORD) {
+    if (!g_audioProtectionEnabled) {
+        // Avoid COM/WASAPI polling overhead when audio protection is disabled;
+        // refresh the feature flag every 10 seconds in case it was toggled without a window switch.
+        if (++g_idleFlagCheckTicks < 5) return;
+        g_idleFlagCheckTicks = 0;
+        QueryAudioProtectionFlag();
+        if (!g_audioProtectionEnabled) return;
+    }
+    g_idleFlagCheckTicks = 0;
     auto current = QueryActiveAudioPids();
     if (current != g_lastAudioPids) {
         if (SendAudioPids(current) == ERROR_SUCCESS) {
@@ -161,7 +198,12 @@ DWORD SendForeground(DWORD pid) {
             ReadFile(pipe, &request, kHeaderSize, &read, nullptr) && read == kHeaderSize;
         const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
         CloseHandle(pipe);
-        if (ok) return ERROR_SUCCESS;
+        if (ok) {
+            if (request.magic == kProtocolMagic) {
+                UpdateAudioProtectionState(request.expAudioProtection != 0);
+            }
+            return ERROR_SUCCESS;
+        }
         if (error != ERROR_PIPE_BUSY && error != ERROR_PIPE_NOT_CONNECTED) return error;
     }
     return ERROR_PIPE_BUSY;
@@ -206,9 +248,11 @@ int RunAgentProcess() {
             Sleep(200);
         }
     }
-    auto initialAudio = QueryActiveAudioPids();
-    if (!initialAudio.empty() && SendAudioPids(initialAudio) == ERROR_SUCCESS) {
-        g_lastAudioPids = std::move(initialAudio);
+    if (g_audioProtectionEnabled) {
+        auto initialAudio = QueryActiveAudioPids();
+        if (!initialAudio.empty() && SendAudioPids(initialAudio) == ERROR_SUCCESS) {
+            g_lastAudioPids = std::move(initialAudio);
+        }
     }
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {

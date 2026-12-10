@@ -630,16 +630,22 @@ void Boost(DWORD pid) {
     }
 }
 
-std::unordered_map<DWORD, std::vector<DWORD>> GetProcessTree() {
+struct ProcessTreeSnapshot {
     std::unordered_map<DWORD, std::vector<DWORD>> children;
+    std::unordered_map<DWORD, DWORD> parentOf;
+};
+
+ProcessTreeSnapshot GetProcessTree() {
+    ProcessTreeSnapshot snapshotData;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return children;
+    if (snapshot == INVALID_HANDLE_VALUE) return snapshotData;
     PROCESSENTRY32W entry{ sizeof(entry) };
     if (Process32FirstW(snapshot, &entry)) do {
-        children[entry.th32ParentProcessID].push_back(entry.th32ProcessID);
+        snapshotData.children[entry.th32ParentProcessID].push_back(entry.th32ProcessID);
+        snapshotData.parentOf[entry.th32ProcessID] = entry.th32ParentProcessID;
     } while (Process32NextW(snapshot, &entry));
     CloseHandle(snapshot);
-    return children;
+    return snapshotData;
 }
 
 std::vector<DWORD> GetDescendants(DWORD root, const std::unordered_map<DWORD, std::vector<DWORD>>& children) {
@@ -696,7 +702,18 @@ void ScanProcesses() {
 
     auto tree = GetProcessTree();
     std::unordered_map<DWORD, DWORD> foreground;
-    { std::lock_guard guard(g_lock); foreground = g_foregroundPids; }
+    std::unordered_map<DWORD, std::unordered_set<DWORD>> sessionAudioPids;
+    {
+        std::lock_guard guard(g_lock);
+        foreground = g_foregroundPids;
+        for (auto it = g_audioPids.begin(); it != g_audioPids.end();) {
+            if (!activeSessions.contains(it->first)) it = g_audioPids.erase(it);
+            else ++it;
+        }
+        if (g_expAudioProtection.load()) {
+            sessionAudioPids = g_audioPids;
+        }
+    }
     std::unordered_map<DWORD, std::unordered_set<DWORD>> foregroundTrees;
     for (const auto& [session, pid] : foreground) {
         if (!pid || !activeSessions.contains(session) || !AgentRunning(session)) continue;
@@ -709,7 +726,31 @@ void ScanProcesses() {
         auto& foregroundTree = foregroundTrees[session];
         foregroundTree.insert(pid);
         if (ShouldExpandForegroundTree(pid)) {
-            for (DWORD child : GetDescendants(pid, tree)) foregroundTree.insert(child);
+            for (DWORD child : GetDescendants(pid, tree.children)) foregroundTree.insert(child);
+        }
+    }
+    // Expand active audio PIDs to include non-shell parent app trees (e.g. Chromium/Electron
+    // audio utility child -> parent browser + decoding renderer tabs) while never expanding
+    // shell launchers such as explorer.exe or svchost.exe.
+    std::unordered_set<DWORD> audiblePids;
+    for (const auto& [session, pids] : sessionAudioPids) {
+        for (DWORD audioPid : pids) {
+            if (!audioPid) continue;
+            audiblePids.insert(audioPid);
+            if (ShouldExpandForegroundTree(audioPid)) {
+                for (DWORD child : GetDescendants(audioPid, tree.children)) audiblePids.insert(child);
+            }
+            auto parentIt = tree.parentOf.find(audioPid);
+            if (parentIt != tree.parentOf.end() && parentIt->second != 0 &&
+                ShouldExpandForegroundTree(parentIt->second)) {
+                DWORD parentSession = 0;
+                if (ProcessIdToSessionId(parentIt->second, &parentSession) && parentSession == session) {
+                    audiblePids.insert(parentIt->second);
+                    for (DWORD siblingOrChild : GetDescendants(parentIt->second, tree.children)) {
+                        audiblePids.insert(siblingOrChild);
+                    }
+                }
+            }
         }
     }
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -739,7 +780,7 @@ void ScanProcesses() {
                     }
                 }
                 Restore(entry.th32ProcessID, false, true);
-            } else if (IsAudiblePid(entry.th32ProcessID)) {
+            } else if (audiblePids.contains(entry.th32ProcessID)) {
                 if (g_managed.contains(entry.th32ProcessID)) {
                     if (IsLoggingEnabled()) {
                         try {
@@ -819,7 +860,7 @@ void ApplyForegroundChanges() {
         std::unordered_set<DWORD> currentTree;
         currentTree.insert(currentPid);
         if (ShouldExpandForegroundTree(currentPid)) {
-            for (DWORD child : GetDescendants(currentPid, tree)) currentTree.insert(child);
+            for (DWORD child : GetDescendants(currentPid, tree.children)) currentTree.insert(child);
         }
         for (DWORD pid : currentTree) {
             g_backgroundSince.erase(pid);
@@ -830,7 +871,7 @@ void ApplyForegroundChanges() {
         std::unordered_set<DWORD> previousTree;
         previousTree.insert(prevPid);
         if (ShouldExpandForegroundTree(prevPid)) {
-            for (DWORD child : GetDescendants(prevPid, tree)) previousTree.insert(child);
+            for (DWORD child : GetDescendants(prevPid, tree.children)) previousTree.insert(child);
         }
         const DWORD throttleDelaySec = g_throttleDelaySec.load();
         const ULONGLONG nowMs = GetTickCount64();
@@ -1098,7 +1139,8 @@ DWORD WINAPI PipeThread(void*) {
                     response.enabled = response.mode == PowerMode::AlwaysOn || (response.mode == PowerMode::Automatic && response.onBattery);
                     response.processCount = g_managedCount.load();
                     response.foregroundPid = saved ? 1 : 0;
-                    DWORD responseSize = request.action == PipeAction::Foreground ? kHeaderSize : sizeof(response);
+                    DWORD responseSize = (request.action == PipeAction::Foreground || request.action == PipeAction::AudioPids)
+                        ? kHeaderSize : sizeof(response);
                     energystar::core::PipeWriteMessage(pipe, &response, responseSize, g_stopEvent, ioEvent, 2000);
                 }
             } catch (...) {
@@ -1356,27 +1398,72 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
                 const bool timerOn = g_expTimerCoalescing.load();
                 const bool memOn = g_expMemoryPriority.load();
                 for (auto& [pid, mp] : g_managed) {
-                    if (IsExcluded(pid) || IsAudiblePid(pid)) {
+                    if (IsExcluded(pid) || (!mp.dynamicService && IsAudiblePid(pid))) {
                         restore.push_back(pid);
                         continue;
                     }
-                    if ((!timerOn && mp.timerCoalesced) || (!memOn && mp.memoryPriorityApplied)) {
+                    if (mp.dynamicService) continue;
+                    const bool wantTimerOff = (!timerOn && mp.timerCoalesced);
+                    const bool wantTimerOn = (timerOn && !mp.timerCoalesced);
+                    const bool wantMemOff = (!memOn && mp.memoryPriorityApplied);
+                    const bool wantMemOn = (memOn && !mp.memoryPriorityApplied);
+                    if (wantTimerOff || wantTimerOn || wantMemOff || wantMemOn) {
                         HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, FALSE, pid);
                         if (proc) {
-                            if (!timerOn && mp.timerCoalesced) {
-                                PROCESS_POWER_THROTTLING_STATE ts{};
-                                ts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-                                // Preserve EcoQoS (0x1) while returning IGNORE_TIMER_RESOLUTION (0x4) to OS default.
-                                ts.ControlMask = mp.qosApplied ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
-                                ts.StateMask = mp.qosApplied ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
-                                SetProcessInformation(proc, ProcessPowerThrottling, &ts, sizeof(ts));
-                                mp.timerCoalesced = false;
-                            }
-                            if (!memOn && mp.memoryPriorityApplied) {
-                                MEMORY_PRIORITY_INFORMATION mi{};
-                                mi.MemoryPriority = mp.originalMemoryPriority;
-                                SetProcessInformation(proc, ProcessMemoryPriority, &mi, sizeof(mi));
-                                mp.memoryPriorityApplied = false;
+                            FILETIME created{}, exited{}, kernel{}, user{};
+                            const bool sameProcess = GetProcessTimes(proc, &created, &exited, &kernel, &user) &&
+                                CompareFileTime(&created, &mp.created) == 0;
+                            if (sameProcess) {
+                                bool changedTimer = false;
+                                bool changedMem = false;
+                                if (wantTimerOff) {
+                                    PROCESS_POWER_THROTTLING_STATE ts{};
+                                    ts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+                                    // Preserve EcoQoS (0x1) while returning IGNORE_TIMER_RESOLUTION (0x4) to OS default.
+                                    ts.ControlMask = mp.qosApplied ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
+                                    ts.StateMask = mp.qosApplied ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
+                                    if (SetProcessInformation(proc, ProcessPowerThrottling, &ts, sizeof(ts))) {
+                                        mp.timerCoalesced = false;
+                                        changedTimer = true;
+                                    }
+                                } else if (wantTimerOn) {
+                                    PROCESS_POWER_THROTTLING_STATE ts{};
+                                    ts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+                                    const ULONG flags = (mp.qosApplied ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0) |
+                                        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+                                    ts.ControlMask = flags;
+                                    ts.StateMask = flags;
+                                    if (SetProcessInformation(proc, ProcessPowerThrottling, &ts, sizeof(ts))) {
+                                        mp.timerCoalesced = true;
+                                        changedTimer = true;
+                                    }
+                                }
+                                if (wantMemOff) {
+                                    MEMORY_PRIORITY_INFORMATION mi{};
+                                    mi.MemoryPriority = mp.originalMemoryPriority;
+                                    if (SetProcessInformation(proc, ProcessMemoryPriority, &mi, sizeof(mi))) {
+                                        mp.memoryPriorityApplied = false;
+                                        changedMem = true;
+                                    }
+                                } else if (wantMemOn) {
+                                    MEMORY_PRIORITY_INFORMATION curMem{};
+                                    if (GetProcessInformation(proc, ProcessMemoryPriority, &curMem, sizeof(curMem)) &&
+                                        curMem.MemoryPriority > MEMORY_PRIORITY_VERY_LOW) {
+                                        mp.originalMemoryPriority = curMem.MemoryPriority;
+                                        MEMORY_PRIORITY_INFORMATION lowMem{};
+                                        lowMem.MemoryPriority = MEMORY_PRIORITY_VERY_LOW;
+                                        if (SetProcessInformation(proc, ProcessMemoryPriority, &lowMem, sizeof(lowMem))) {
+                                            mp.memoryPriorityApplied = true;
+                                            changedMem = true;
+                                        }
+                                    }
+                                }
+                                if ((changedTimer || changedMem) && IsLoggingEnabled()) {
+                                    Log(L"INFO", L"[EXPERIMENTAL] Live-updated " + GetProcessName(pid) +
+                                        L" (PID " + std::to_wstring(pid) +
+                                        L", timer_coalesce=" + (mp.timerCoalesced ? L"on" : L"off") +
+                                        L", mem_prio=" + (mp.memoryPriorityApplied ? L"VERY_LOW" : L"restored") + L").");
+                                }
                             }
                             CloseHandle(proc);
                         }

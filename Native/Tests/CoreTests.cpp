@@ -479,6 +479,72 @@ void TestDynamicServiceSpikeAlgorithm() {
     EXPECT(std::wstring(PriorityClassName(0)) == L"UNKNOWN");
 }
 
+void TestOverlappedPipeAudioPidsHeaderRoundTrip() {
+    const std::wstring pipeName = L"\\\\.\\pipe\\EnergyStar.UnitTest.Audio." + std::to_wstring(GetCurrentProcessId());
+    HANDLE server = CreateNamedPipeW(pipeName.c_str(),
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1, sizeof(PipeMessage), sizeof(PipeMessage), 1000, nullptr);
+    EXPECT(server != INVALID_HANDLE_VALUE);
+    if (server == INVALID_HANDLE_VALUE) return;
+
+    HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    bool serverOk = false;
+
+    std::thread serverThread([&]() {
+        OVERLAPPED ov{};
+        ov.hEvent = ioEvent;
+        BOOL connected = ConnectNamedPipe(server, &ov);
+        if (!connected && GetLastError() == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(ioEvent, 3000) == WAIT_OBJECT_0) {
+                DWORD ignored = 0;
+                connected = GetOverlappedResult(server, &ov, &ignored, FALSE);
+            }
+        } else if (!connected && GetLastError() == ERROR_PIPE_CONNECTED) {
+            connected = TRUE;
+        }
+        if (!connected) return;
+
+        PipeMessage req{};
+        DWORD bytes = 0;
+        if (!PipeReadMessage(server, &req, sizeof(req), stopEvent, ioEvent, 2000, bytes)) return;
+        if (bytes != kHeaderSize || req.magic != kProtocolMagic || req.action != PipeAction::AudioPids) return;
+        if (req.audioSessionId != 1 || req.audioPidCount != 2 || req.audioPids[0] != 1111 || req.audioPids[1] != 2222) return;
+
+        PipeMessage resp{};
+        resp.expAudioProtection = 1;
+        // AudioPids must reply with kHeaderSize so Agent's kHeaderSize ReadFile does not fail with ERROR_MORE_DATA.
+        serverOk = PipeWriteMessage(server, &resp, kHeaderSize, stopEvent, ioEvent, 2000);
+        FlushFileBuffers(server);
+        DisconnectNamedPipe(server);
+    });
+
+    HANDLE client = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    EXPECT(client != INVALID_HANDLE_VALUE);
+    if (client != INVALID_HANDLE_VALUE) {
+        PipeMessage msg{};
+        msg.action = PipeAction::AudioPids;
+        msg.audioSessionId = 1;
+        msg.audioPidCount = 2;
+        msg.audioPids[0] = 1111;
+        msg.audioPids[1] = 2222;
+        DWORD written = 0, read = 0;
+        const BOOL ok = WriteFile(client, &msg, kHeaderSize, &written, nullptr) && written == kHeaderSize &&
+            ReadFile(client, &msg, kHeaderSize, &read, nullptr) && read == kHeaderSize;
+        EXPECT(ok != FALSE);
+        EXPECT(msg.magic == kProtocolMagic);
+        EXPECT(msg.expAudioProtection == 1);
+        CloseHandle(client);
+    }
+
+    serverThread.join();
+    EXPECT(serverOk);
+    CloseHandle(ioEvent);
+    CloseHandle(stopEvent);
+    CloseHandle(server);
+}
+
 } // namespace
 
 int main() {
@@ -493,6 +559,7 @@ int main() {
     TestProtocolLayout();
     TestOverlappedPipeConfigureAndStatusRoundTrip();
     TestDynamicServiceSpikeAlgorithm();
+    TestOverlappedPipeAudioPidsHeaderRoundTrip();
 
     if (g_failures == 0) {
         std::cout << "All EnergyStarCore unit tests passed.\n";

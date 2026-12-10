@@ -475,7 +475,16 @@ const wchar_t kHelpText[] =
     L"6. WINDOWS SERVICE & AGENT\r\n"
     L"• EnergyStarService runs in Session 0 as a background service to enforce EcoQoS policies.\r\n"
     L"• The Agent runs in your interactive user session to notify the service when you switch or restore foreground windows.\r\n"
-    L"• You can Install, Start, Stop, or Remove the service at any time from the Power or Settings tab.";
+    L"• You can Install, Start, Stop, or Remove the service at any time from the Power or Settings tab.\r\n\r\n"
+    L"7. DYNAMIC SERVICE SPIKE PROTECTION\r\n"
+    L"• EnergyStar monitors non-Windows third-party Session 0 services for sustained CPU spikes (>= 10% total CPU or >= 50% of one core for ~10 sec) and temporarily applies EcoQoS + IDLE priority.\r\n"
+    L"• Core Windows services under C:\\Windows\\* and built-in system processes are never throttled.\r\n"
+    L"• Throttled services automatically restore to NORMAL priority once CPU usage calms down for ~15 sec.\r\n\r\n"
+    L"8. EXPERIMENTAL FEATURES (Experimental Tab)\r\n"
+    L"• All Experimental controls are opt-in (disabled by default) and log activity under [EXPERIMENTAL]:\r\n"
+    L"  - Timer resolution coalescing: ignores high-resolution timer requests from background apps so the CPU stays in deeper idle states.\r\n"
+    L"  - Background memory priority: lowers throttled background app memory priority to Very Low under RAM pressure and restores it on focus.\r\n"
+    L"  - Active audio session protection: automatically exempts background apps with active audio playback from throttling.";
 
 const wchar_t kAboutText[] =
     L"EnergyStar " ENERGYSTAR_VERSION_W L"\r\n"
