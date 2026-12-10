@@ -46,9 +46,17 @@ struct ManagedProcess {
     FILETIME created{};
     bool priorityApplied{};
     bool qosApplied{};
+    bool dynamicService{};
+};
+struct ServiceSample {
+    FILETIME created{};
+    ULONGLONG procTime100ns{};
+    ULONGLONG wallTime100ns{};
+    energystar::core::ServiceSpikeState spike{};
 };
 std::unordered_map<DWORD, ManagedProcess> g_managed;
 std::unordered_map<DWORD, ULONGLONG> g_backgroundSince;
+std::unordered_map<DWORD, ServiceSample> g_serviceSamples;
 std::unordered_map<DWORD, HANDLE> g_agents;
 HANDLE g_jobObject{};
 std::atomic<DWORD> g_managedCount{};
@@ -56,11 +64,29 @@ std::atomic<DWORD> g_startupGraceSec{ kDefaultStartupGraceSec };
 std::atomic<DWORD> g_throttleDelaySec{ kDefaultThrottleDelaySec };
 std::atomic<bool> g_configChanged{};
 std::wstring g_dataDir;
+std::wstring g_windowsDir;
+DWORD g_logicalCpuCount = 1;
+bool g_wasActive = false;
 std::unordered_map<DWORD, DWORD> g_foregroundPids;
 std::unordered_map<DWORD, DWORD> g_previousForegroundPids;
 bool g_scanLogged = false;
 std::mutex g_traceDebounceLock;
 ULONGLONG g_lastProcessEventMs = 0;
+
+std::wstring FormatPercent(double value) {
+    wchar_t buf[32]{};
+    swprintf_s(buf, L"%.1f%%", value);
+    return buf;
+}
+
+const wchar_t* PowerModeName(PowerMode mode) {
+    switch (mode) {
+    case PowerMode::Automatic: return L"auto";
+    case PowerMode::AlwaysOn: return L"always";
+    case PowerMode::Off: return L"off";
+    default: return L"unknown";
+    }
+}
 
 bool ReadUtf8File(const std::filesystem::path& path, std::string& out) {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -265,8 +291,11 @@ void Restore(DWORD pid, bool logRestore = true, bool boost = false) {
         (it->second.priorityApplied && priorityRestored);
     if (logRestore && changed && IsLoggingEnabled()) {
         try {
-            Log(L"INFO", (boost ? L"Boosted " : L"Restored ") + GetProcessName(pid) +
-                L" (PID " + std::to_wstring(pid) + L").");
+            const wchar_t* tag = it->second.dynamicService ? L"[SERVICE] " : L"[APP] ";
+            Log(L"INFO", std::wstring(tag) + (boost ? L"Boosted " : L"Restored ") + GetProcessName(pid) +
+                L" (PID " + std::to_wstring(pid) + L", priority=" +
+                energystar::core::PriorityClassName(priority) +
+                L", ecoqos=" + (boost ? L"high" : L"default") + L").");
         } catch (...) {
         }
     }
@@ -323,20 +352,141 @@ void Throttle(DWORD pid) {
     BOOL priorityApplied = SetPriorityClass(process, backgroundPriority);
     DWORD prioErr = priorityApplied ? 0 : GetLastError();
     if (priorityApplied || qosApplied) {
-        g_managed[pid] = ManagedProcess{ original, created, priorityApplied != FALSE, qosApplied != FALSE };
+        g_managed[pid] = ManagedProcess{ original, created, priorityApplied != FALSE, qosApplied != FALSE, false };
         g_managedCount = static_cast<DWORD>(g_managed.size());
         if (IsLoggingEnabled()) {
             try {
                 std::wstring procName = GetProcessName(pid);
                 if (!priorityApplied) {
-                    Log(L"WARN", L"SetPriorityClass failed for " + procName + L" (PID " + std::to_wstring(pid) + L", error " + std::to_wstring(prioErr) + L").");
+                    Log(L"WARN", L"[APP] SetPriorityClass failed for " + procName + L" (PID " + std::to_wstring(pid) + L", error " + std::to_wstring(prioErr) + L").");
                 }
-                Log(L"INFO", L"Throttled " + procName + L" (PID " + std::to_wstring(pid) + L").");
+                Log(L"INFO", L"[APP] Throttled " + procName + L" (PID " + std::to_wstring(pid) +
+                    L", priority=" + energystar::core::PriorityClassName(priorityApplied ? backgroundPriority : original) +
+                    L", ecoqos=" + (qosApplied ? L"on" : L"unchanged") + L").");
             } catch (...) {
             }
         }
     }
     CloseHandle(process);
+}
+
+bool ThrottleDynamicService(DWORD pid, const std::wstring& procName, const FILETIME& created,
+    DWORD originalPriority, const energystar::core::ProcessCpuMetrics& metrics) {
+    if (g_managed.contains(pid)) return true;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    FILETIME curCreated{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(process, &curCreated, &exited, &kernel, &user) ||
+        CompareFileTime(&curCreated, &created) != 0) {
+        CloseHandle(process);
+        return false;
+    }
+
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    state.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    BOOL qosApplied = SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state));
+    BOOL priorityApplied = SetPriorityClass(process, kEfficiencyPriority);
+    DWORD prioErr = priorityApplied ? 0 : GetLastError();
+    CloseHandle(process);
+
+    if (priorityApplied || qosApplied) {
+        g_managed[pid] = ManagedProcess{ originalPriority, created, priorityApplied != FALSE, qosApplied != FALSE, true };
+        g_managedCount = static_cast<DWORD>(g_managed.size());
+        if (IsLoggingEnabled()) {
+            try {
+                if (!priorityApplied) {
+                    Log(L"WARN", L"[SERVICE] SetPriorityClass failed for " + procName + L" (PID " + std::to_wstring(pid) + L", error " + std::to_wstring(prioErr) + L").");
+                }
+                Log(L"INFO", L"[SERVICE] CPU spike detected: " + procName + L" (PID " + std::to_wstring(pid) +
+                    L", cpu=" + FormatPercent(metrics.systemPercent) + L" sys / " +
+                    FormatPercent(metrics.corePercent) + L" core, streak=" +
+                    std::to_wstring(energystar::core::kServiceSpikeConsecutiveScans) + L"/" +
+                    std::to_wstring(energystar::core::kServiceSpikeConsecutiveScans) +
+                    L") -> Throttled (priority=" +
+                    energystar::core::PriorityClassName(priorityApplied ? kEfficiencyPriority : originalPriority) +
+                    L", ecoqos=" + (qosApplied ? L"on" : L"unchanged") + L").");
+            } catch (...) {
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+void EvaluateSession0Service(DWORD pid, ULONGLONG nowFtU64) {
+    if (pid == 0 || pid == 4 || IsExcluded(pid)) return;
+
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return;
+
+    wchar_t image[MAX_PATH]{};
+    DWORD size = MAX_PATH;
+    const bool hasImage = QueryFullProcessImageNameW(process, 0, image, &size) != FALSE;
+    FILETIME created{}, exited{}, kernel{}, user{};
+    const bool hasTimes = GetProcessTimes(process, &created, &exited, &kernel, &user) != FALSE;
+    const DWORD currentPriority = GetPriorityClass(process);
+    CloseHandle(process);
+
+    if (!hasImage || !hasTimes || currentPriority == 0) return;
+    if (energystar::core::IsWindowsSystemPath(image, g_windowsDir.c_str())) return;
+
+    const bool alreadyManaged = g_managed.contains(pid);
+    // Respect services that explicitly raised or lowered their own priority.
+    if (!alreadyManaged && currentPriority != NORMAL_PRIORITY_CLASS) return;
+
+    const DWORD startupGraceSec = g_startupGraceSec.load();
+    if (!alreadyManaged && startupGraceSec > 0 &&
+        energystar::core::IsWithinStartupGrace(FileTimeToU64(created), nowFtU64, startupGraceSec)) {
+        return;
+    }
+
+    const ULONGLONG procTime100ns = FileTimeToU64(kernel) + FileTimeToU64(user);
+    auto& sample = g_serviceSamples[pid];
+    if (sample.wallTime100ns == 0 || CompareFileTime(&created, &sample.created) != 0) {
+        sample.created = created;
+        sample.procTime100ns = procTime100ns;
+        sample.wallTime100ns = nowFtU64;
+        sample.spike = energystar::core::ServiceSpikeState{};
+        sample.spike.throttled = alreadyManaged;
+        return;
+    }
+
+    const auto metrics = energystar::core::ComputeProcessCpuMetrics(
+        sample.procTime100ns, procTime100ns,
+        sample.wallTime100ns, nowFtU64,
+        g_logicalCpuCount);
+    if (!metrics.valid) {
+        // Too soon since last sample (e.g. ETW wake-up < 1s); preserve baseline.
+        return;
+    }
+
+    sample.procTime100ns = procTime100ns;
+    sample.wallTime100ns = nowFtU64;
+    sample.spike.throttled = alreadyManaged;
+
+    const auto decision = energystar::core::EvaluateServiceSpike(metrics, sample.spike);
+    if (decision == energystar::core::ServiceSpikeDecision::Throttle) {
+        const std::wstring procName = energystar::core::ExtractFileName(image);
+        if (!ThrottleDynamicService(pid, procName, created, currentPriority, metrics)) {
+            sample.spike.throttled = false;
+        }
+    } else if (decision == energystar::core::ServiceSpikeDecision::Restore) {
+        const std::wstring procName = energystar::core::ExtractFileName(image);
+        Restore(pid, false, false);
+        if (IsLoggingEnabled()) {
+            try {
+                Log(L"INFO", L"[SERVICE] CPU calmed: " + procName + L" (PID " + std::to_wstring(pid) +
+                    L", cpu=" + FormatPercent(metrics.systemPercent) + L" sys / " +
+                    FormatPercent(metrics.corePercent) + L" core, calm=" +
+                    std::to_wstring(energystar::core::kServiceCalmConsecutiveScans) + L"/" +
+                    std::to_wstring(energystar::core::kServiceCalmConsecutiveScans) +
+                    L") -> Restored (priority=NORMAL, ecoqos=default).");
+            } catch (...) {
+            }
+        }
+    }
 }
 
 void Boost(DWORD pid) {
@@ -380,6 +530,14 @@ void Boost(DWORD pid) {
     }
     CloseHandle(process);
     if (sameProcess && qosOff && priorityOk) {
+        if (IsLoggingEnabled()) {
+            try {
+                const DWORD finalPrio = targetPriority != 0 ? targetPriority : currentPriority;
+                Log(L"INFO", L"[APP] Boosted " + GetProcessName(pid) + L" (PID " + std::to_wstring(pid) +
+                    L", priority=" + energystar::core::PriorityClassName(finalPrio) + L", ecoqos=high).");
+            } catch (...) {
+            }
+        }
         auto currentIt = g_managed.find(pid);
         if (currentIt != g_managed.end()) {
             g_managed.erase(currentIt);
@@ -443,11 +601,15 @@ bool AgentRunning(DWORD sessionId);
 
 void ScanProcesses() {
     const auto activeSessions = GetActiveSessions();
-    if (activeSessions.empty()) return;
     if (!g_scanLogged) {
         g_scanLogged = true;
-        Log(L"INFO", L"Scanning user-session processes for background throttling.");
+        Log(L"INFO", L"[SYSTEM] Scanning user-session apps and monitoring Session 0 third-party services for CPU spikes (CPUs=" +
+            std::to_wstring(g_logicalCpuCount) + L").");
     }
+    FILETIME nowFt{};
+    GetSystemTimeAsFileTime(&nowFt);
+    const ULONGLONG nowFtU64 = FileTimeToU64(nowFt);
+
     auto tree = GetProcessTree();
     std::unordered_map<DWORD, DWORD> foreground;
     { std::lock_guard guard(g_lock); foreground = g_foregroundPids; }
@@ -471,7 +633,10 @@ void ScanProcesses() {
     PROCESSENTRY32W entry{ sizeof(entry) };
     if (Process32FirstW(snapshot, &entry)) do {
         DWORD ownerSession = 0;
-        if (ProcessIdToSessionId(entry.th32ProcessID, &ownerSession) && activeSessions.contains(ownerSession)) {
+        if (!ProcessIdToSessionId(entry.th32ProcessID, &ownerSession)) continue;
+        if (ownerSession == 0) {
+            EvaluateSession0Service(entry.th32ProcessID, nowFtU64);
+        } else if (activeSessions.contains(ownerSession)) {
             const auto found = foregroundTrees.find(ownerSession);
             if (found == foregroundTrees.end()) {
                 if (g_managed.contains(entry.th32ProcessID)) Restore(entry.th32ProcessID, false);
@@ -483,8 +648,8 @@ void ScanProcesses() {
                 if (IsLoggingEnabled() && itFg != foreground.end() && itFg->second != 0 &&
                     entry.th32ProcessID != itFg->second && g_managed.contains(entry.th32ProcessID)) {
                     try {
-                        Log(L"INFO", L"Boosted child process " + GetProcessName(entry.th32ProcessID) +
-                            L" (PID " + std::to_wstring(entry.th32ProcessID) + L") of PID " +
+                        Log(L"INFO", L"[APP] Boosted child " + GetProcessName(entry.th32ProcessID) +
+                            L" (PID " + std::to_wstring(entry.th32ProcessID) + L") of foreground PID " +
                             std::to_wstring(itFg->second) + L".");
                     } catch (...) {
                     }
@@ -515,6 +680,14 @@ void ScanProcesses() {
         CloseHandle(process);
         if (!sameProcess) { it = g_managed.erase(it); g_managedCount = static_cast<DWORD>(g_managed.size()); continue; }
         ++it;
+    }
+    for (auto it = g_serviceSamples.begin(); it != g_serviceSamples.end();) {
+        DWORD sessionId = 0;
+        if (!ProcessIdToSessionId(it->first, &sessionId) || sessionId != 0) {
+            it = g_serviceSamples.erase(it);
+        } else {
+            ++it;
+        }
     }
     const DWORD throttleDelaySec = g_throttleDelaySec.load();
     const ULONGLONG nowMs = GetTickCount64();
@@ -654,7 +827,24 @@ bool SaveConfig(const PipeMessage& input) {
     LoadConfig();
     g_configChanged = true;
     if (loggingJustEnabled) {
-        Log(L"INFO", L"Logging enabled. Log file: " + (std::filesystem::path(g_dataDir) / L"EnergyStar.log").wstring());
+        Log(L"INFO", L"[SYSTEM] Logging enabled. Log file: " + (std::filesystem::path(g_dataDir) / L"EnergyStar.log").wstring());
+    }
+    if (IsLoggingEnabled()) {
+        PowerMode mode{};
+        DWORD grace = 0;
+        DWORD delay = 0;
+        DWORD excl = 0;
+        {
+            std::lock_guard guard(g_lock);
+            mode = g_config.mode;
+            grace = g_config.startupGraceSec;
+            delay = g_config.throttleDelaySec;
+            excl = g_config.exclusionCount;
+        }
+        Log(L"INFO", L"[CONFIG] Applied settings: mode=" + std::wstring(PowerModeName(mode)) +
+            L", startup_grace=" + std::to_wstring(grace) + L"s" +
+            L", throttle_delay=" + std::to_wstring(delay) + L"s" +
+            L", whitelist=" + std::to_wstring(excl) + L" path(s).");
     }
     return true;
 }
@@ -942,6 +1132,15 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
         SetInformationJobObject(g_jobObject, JobObjectExtendedLimitInformation, &limitInfo, sizeof(limitInfo));
     }
     g_dataDir = GetDataDirectory();
+    wchar_t winDirBuf[MAX_PATH]{};
+    const UINT winDirLen = GetWindowsDirectoryW(winDirBuf, MAX_PATH);
+    g_windowsDir = (winDirLen > 0 && winDirLen < MAX_PATH) ? std::wstring(winDirBuf, winDirLen) : L"C:\\Windows";
+    g_logicalCpuCount = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (g_logicalCpuCount == 0) {
+        SYSTEM_INFO sysInfo{};
+        GetSystemInfo(&sysInfo);
+        g_logicalCpuCount = sysInfo.dwNumberOfProcessors > 0 ? sysInfo.dwNumberOfProcessors : 1;
+    }
     MigrateLegacySettings();
     try {
         LoadConfig();
@@ -950,10 +1149,14 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
         g_config.mode = HasSystemBattery() ? PowerMode::Automatic : PowerMode::AlwaysOn;
     }
     if (g_config.logging) {
-        Log(L"INFO", L"Logging enabled. Log file: " + (std::filesystem::path(g_dataDir) / L"EnergyStar.log").wstring());
+        Log(L"INFO", L"[SYSTEM] Logging enabled. Log file: " + (std::filesystem::path(g_dataDir) / L"EnergyStar.log").wstring());
     }
-    Log(L"INFO", L"EnergyStar starting.");
-    Log(L"INFO", L"Foreground event hook registered.");
+    Log(L"INFO", L"[SYSTEM] EnergyStar starting (mode=" + std::wstring(PowerModeName(g_config.mode)) +
+        L", startup_grace=" + std::to_wstring(g_config.startupGraceSec) + L"s" +
+        L", throttle_delay=" + std::to_wstring(g_config.throttleDelaySec) + L"s" +
+        L", whitelist=" + std::to_wstring(g_config.exclusionCount) +
+        L", cpus=" + std::to_wstring(g_logicalCpuCount) + L").");
+    Log(L"INFO", L"[SYSTEM] Foreground event hook registered.");
     try {
         LaunchAgents();
     } catch (...) {
@@ -961,7 +1164,7 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
     HANDLE pipeThread = CreateThread(nullptr, 0, PipeThread, nullptr, 0, nullptr);
     try {
         if (!StartProcessTrace()) {
-            Log(L"WARN", L"Process-start tracing unavailable; using 5s scan.");
+            Log(L"WARN", L"[SYSTEM] Process-start tracing unavailable; using 5s scan.");
         }
     } catch (...) {
     }
@@ -993,11 +1196,19 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
             try {
                 std::vector<DWORD> restore;
                 for (const auto& item : g_managed) if (IsExcluded(item.first)) restore.push_back(item.first);
-                for (DWORD pid : restore) Restore(pid);
+                for (DWORD pid : restore) {
+                    g_serviceSamples.erase(pid);
+                    Restore(pid);
+                }
             } catch (...) {
             }
         }
         if (enabled) {
+            if (!g_wasActive) {
+                g_wasActive = true;
+                Log(L"INFO", L"[SYSTEM] Throttling active (mode=" + std::wstring(PowerModeName(mode)) +
+                    L", ac=" + (power.ACLineStatus == 0 ? L"battery" : L"plugged") + L").");
+            }
             try {
                 if (foregroundEvent) {
                     ApplyForegroundChanges();
@@ -1007,8 +1218,11 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
             } catch (...) {
             }
         } else {
+            const bool transitionedInactive = g_wasActive;
+            g_wasActive = false;
             g_scanLogged = false;
             g_backgroundSince.clear();
+            g_serviceSamples.clear();
             {
                 std::lock_guard guard(g_lock);
                 g_previousForegroundPids.clear();
@@ -1016,7 +1230,12 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
             try {
                 std::vector<DWORD> pids;
                 for (auto& item : g_managed) pids.push_back(item.first);
-                for (DWORD pid : pids) Restore(pid);
+                for (DWORD pid : pids) Restore(pid, false);
+                if (transitionedInactive || !pids.empty()) {
+                    Log(L"INFO", L"[SYSTEM] Throttling paused (mode=" + std::wstring(PowerModeName(mode)) +
+                        L", ac=" + (power.ACLineStatus == 0 ? L"battery" : L"plugged") +
+                        L"); restored " + std::to_wstring(pids.size()) + L" managed process(es).");
+                }
             } catch (...) {
             }
         }
@@ -1024,9 +1243,11 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
     try {
         std::vector<DWORD> pids;
         for (auto& item : g_managed) pids.push_back(item.first);
-        for (DWORD pid : pids) Restore(pid);
+        for (DWORD pid : pids) Restore(pid, false);
+        Log(L"INFO", L"[SYSTEM] EnergyStar stopping; restored " + std::to_wstring(pids.size()) + L" managed process(es).");
     } catch (...) {
     }
+    g_serviceSamples.clear();
     for (auto& item : g_agents) { TerminateProcess(item.second, 0); CloseHandle(item.second); }
     g_agents.clear();
     try {

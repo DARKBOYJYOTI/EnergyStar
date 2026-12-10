@@ -11,8 +11,50 @@ namespace energystar::core {
 constexpr ULONGLONG kDefaultLogMaxBytes = 5ULL * 1024ULL * 1024ULL;
 constexpr ULONGLONG kDefaultProcessEventDebounceMs = 500ULL;
 
+// Dynamic Session 0 third-party service CPU-spike throttling thresholds (ProBalance-style hysteresis).
+constexpr double kServiceSpikeSystemCpuPct = 10.0;   // >= 10% total system CPU
+constexpr double kServiceSpikeCoreCpuPct = 50.0;     // OR >= 50% of 1 full logical core
+constexpr double kServiceCalmSystemCpuPct = 3.0;     // <= 3% total system CPU
+constexpr double kServiceCalmCoreCpuPct = 15.0;      // AND <= 15% of 1 logical core
+constexpr DWORD kServiceSpikeConsecutiveScans = 2;   // 2 consecutive scans (~10s) to engage
+constexpr DWORD kServiceCalmConsecutiveScans = 3;    // 3 consecutive scans (~15s) to release
+constexpr ULONGLONG kMinCpuSampleInterval100ns = 10000000ULL; // 1 second minimum sample window
+
+struct ProcessCpuMetrics {
+    double systemPercent = 0.0; // 0..100% across all logical CPUs (matches Task Manager)
+    double corePercent = 0.0;   // 0..100*N% relative to 1 logical core (100% = 1 full core)
+    bool valid = false;
+};
+
+enum class ServiceSpikeDecision {
+    None = 0,
+    Throttle = 1,
+    Restore = 2
+};
+
+struct ServiceSpikeState {
+    DWORD spikeStreak = 0;
+    DWORD calmStreak = 0;
+    bool throttled = false;
+};
+
 // Extracts the filename portion after the last backslash or forward slash.
 const wchar_t* ExtractFileName(const wchar_t* path);
+
+// Returns true if `imagePath` resides inside `windowsDir` (e.g. C:\Windows), case-insensitively.
+bool IsWindowsSystemPath(const wchar_t* imagePath, const wchar_t* windowsDir);
+
+// Computes multi-core system CPU% and single-core-equivalent CPU% from two GetProcessTimes samples.
+ProcessCpuMetrics ComputeProcessCpuMetrics(
+    ULONGLONG prevProcTime100ns, ULONGLONG currProcTime100ns,
+    ULONGLONG prevWallTime100ns, ULONGLONG currWallTime100ns,
+    DWORD logicalCpuCount);
+
+// Evaluates hysteresis state machine for dynamic Session 0 third-party service throttling.
+ServiceSpikeDecision EvaluateServiceSpike(const ProcessCpuMetrics& metrics, ServiceSpikeState& state);
+
+// Returns a human-readable label for a Win32 priority class (e.g. "IDLE", "NORMAL").
+const wchar_t* PriorityClassName(DWORD priorityClass);
 
 // Returns true if the process name is in the built-in system/shell/audio/input bypass list.
 bool IsBypassProcessName(const wchar_t* processName);

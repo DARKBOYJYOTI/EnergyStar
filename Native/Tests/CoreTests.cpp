@@ -408,6 +408,64 @@ void TestOverlappedPipeConfigureAndStatusRoundTrip() {
     CloseHandle(stopEvent);
 }
 
+void TestDynamicServiceSpikeAlgorithm() {
+    using namespace energystar::core;
+
+    // Path-based Windows OS protection (case-insensitive, directory-boundary safe)
+    EXPECT(IsWindowsSystemPath(L"C:\\Windows\\System32\\svchost.exe", L"C:\\Windows"));
+    EXPECT(IsWindowsSystemPath(L"c:\\windows\\System32\\spoolsv.exe", L"C:\\Windows\\"));
+    EXPECT(!IsWindowsSystemPath(L"C:\\WindowsApp\\Updater.exe", L"C:\\Windows"));
+    EXPECT(!IsWindowsSystemPath(L"C:\\Program Files\\Vendor\\UpdaterService.exe", L"C:\\Windows"));
+    EXPECT(!IsWindowsSystemPath(L"", L"C:\\Windows"));
+    EXPECT(!IsWindowsSystemPath(nullptr, L"C:\\Windows"));
+
+    // Multi-core CPU % calculation (16 logical CPUs, 5s interval, 1 full core pegged)
+    constexpr ULONGLONG kFiveSec = 50000000ULL;
+    auto m1 = ComputeProcessCpuMetrics(1000, 1000 + kFiveSec, 5000, 5000 + kFiveSec, 16);
+    EXPECT(m1.valid);
+    EXPECT(m1.corePercent >= 99.9 && m1.corePercent <= 100.1);
+    EXPECT(m1.systemPercent >= 6.2 && m1.systemPercent <= 6.3);
+
+    // Invalid intervals (< 1s, 0 CPUs, or backward counters) must be rejected
+    EXPECT(!ComputeProcessCpuMetrics(100, 200, 1000, 1000 + 5000000ULL, 16).valid);
+    EXPECT(!ComputeProcessCpuMetrics(500, 400, 1000, 1000 + kFiveSec, 16).valid);
+    EXPECT(!ComputeProcessCpuMetrics(100, 200, 1000, 1000 + kFiveSec, 0).valid);
+
+    // Hysteresis state machine: brief 1-scan burst must NOT throttle
+    ServiceSpikeState state{};
+    ProcessCpuMetrics spike{ 6.25, 100.0, true }; // 1 full core on 16-core CPU
+    ProcessCpuMetrics calm{ 0.5, 8.0, true };
+    EXPECT(EvaluateServiceSpike(spike, state) == ServiceSpikeDecision::None);
+    EXPECT(state.spikeStreak == 1 && !state.throttled);
+    EXPECT(EvaluateServiceSpike(calm, state) == ServiceSpikeDecision::None);
+    EXPECT(state.spikeStreak == 0 && !state.throttled);
+
+    // Sustained 2-scan spike engages throttle
+    EXPECT(EvaluateServiceSpike(spike, state) == ServiceSpikeDecision::None);
+    EXPECT(EvaluateServiceSpike(spike, state) == ServiceSpikeDecision::Throttle);
+    EXPECT(state.throttled);
+
+    // Hysteresis cooldown: 2 calm scans + 1 mid-cooldown spike resets calm streak (no flapping)
+    EXPECT(EvaluateServiceSpike(calm, state) == ServiceSpikeDecision::None);
+    EXPECT(EvaluateServiceSpike(calm, state) == ServiceSpikeDecision::None);
+    EXPECT(state.calmStreak == 2 && state.throttled);
+    EXPECT(EvaluateServiceSpike(spike, state) == ServiceSpikeDecision::None);
+    EXPECT(state.calmStreak == 0 && state.throttled);
+
+    // 3 consecutive calm scans automatically restore
+    EXPECT(EvaluateServiceSpike(calm, state) == ServiceSpikeDecision::None);
+    EXPECT(EvaluateServiceSpike(calm, state) == ServiceSpikeDecision::None);
+    EXPECT(EvaluateServiceSpike(calm, state) == ServiceSpikeDecision::Restore);
+    EXPECT(!state.throttled && state.spikeStreak == 0 && state.calmStreak == 0);
+
+    // Priority class name labels for structured logging
+    EXPECT(std::wstring(PriorityClassName(IDLE_PRIORITY_CLASS)) == L"IDLE");
+    EXPECT(std::wstring(PriorityClassName(BELOW_NORMAL_PRIORITY_CLASS)) == L"BELOW_NORMAL");
+    EXPECT(std::wstring(PriorityClassName(NORMAL_PRIORITY_CLASS)) == L"NORMAL");
+    EXPECT(std::wstring(PriorityClassName(HIGH_PRIORITY_CLASS)) == L"HIGH");
+    EXPECT(std::wstring(PriorityClassName(0)) == L"UNKNOWN");
+}
+
 } // namespace
 
 int main() {
@@ -421,6 +479,7 @@ int main() {
     TestDebounceAndLogRotation();
     TestProtocolLayout();
     TestOverlappedPipeConfigureAndStatusRoundTrip();
+    TestDynamicServiceSpikeAlgorithm();
 
     if (g_failures == 0) {
         std::cout << "All EnergyStarCore unit tests passed.\n";

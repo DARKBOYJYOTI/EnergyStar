@@ -15,6 +15,90 @@ const wchar_t* ExtractFileName(const wchar_t* path) {
     return sep ? (sep + 1) : path;
 }
 
+bool IsWindowsSystemPath(const wchar_t* imagePath, const wchar_t* windowsDir) {
+    if (!imagePath || imagePath[0] == L'\0' || !windowsDir || windowsDir[0] == L'\0') return false;
+    size_t dirLen = wcslen(windowsDir);
+    while (dirLen > 0 && (windowsDir[dirLen - 1] == L'\\' || windowsDir[dirLen - 1] == L'/')) {
+        --dirLen;
+    }
+    if (dirLen == 0) return false;
+    const size_t pathLen = wcslen(imagePath);
+    if (pathLen <= dirLen) return false;
+    if (_wcsnicmp(imagePath, windowsDir, dirLen) != 0) return false;
+    return imagePath[dirLen] == L'\\' || imagePath[dirLen] == L'/';
+}
+
+ProcessCpuMetrics ComputeProcessCpuMetrics(
+    ULONGLONG prevProcTime100ns, ULONGLONG currProcTime100ns,
+    ULONGLONG prevWallTime100ns, ULONGLONG currWallTime100ns,
+    DWORD logicalCpuCount) {
+    ProcessCpuMetrics out{};
+    if (logicalCpuCount == 0) return out;
+    if (currWallTime100ns <= prevWallTime100ns) return out;
+    const ULONGLONG deltaWall = currWallTime100ns - prevWallTime100ns;
+    if (deltaWall < kMinCpuSampleInterval100ns) return out;
+    if (currProcTime100ns < prevProcTime100ns) return out;
+    const ULONGLONG deltaProc = currProcTime100ns - prevProcTime100ns;
+
+    const double corePct = (static_cast<double>(deltaProc) * 100.0) / static_cast<double>(deltaWall);
+    double sysPct = corePct / static_cast<double>(logicalCpuCount);
+    if (sysPct > 100.0) sysPct = 100.0;
+    if (sysPct < 0.0) sysPct = 0.0;
+
+    out.corePercent = corePct;
+    out.systemPercent = sysPct;
+    out.valid = true;
+    return out;
+}
+
+ServiceSpikeDecision EvaluateServiceSpike(const ProcessCpuMetrics& metrics, ServiceSpikeState& state) {
+    if (!metrics.valid) return ServiceSpikeDecision::None;
+
+    if (!state.throttled) {
+        const bool isSpiking = (metrics.systemPercent >= kServiceSpikeSystemCpuPct) ||
+            (metrics.corePercent >= kServiceSpikeCoreCpuPct);
+        if (isSpiking) {
+            ++state.spikeStreak;
+            state.calmStreak = 0;
+            if (state.spikeStreak >= kServiceSpikeConsecutiveScans) {
+                state.throttled = true;
+                state.calmStreak = 0;
+                return ServiceSpikeDecision::Throttle;
+            }
+        } else {
+            state.spikeStreak = 0;
+        }
+        return ServiceSpikeDecision::None;
+    }
+
+    const bool isCalm = (metrics.systemPercent <= kServiceCalmSystemCpuPct) &&
+        (metrics.corePercent <= kServiceCalmCoreCpuPct);
+    if (isCalm) {
+        ++state.calmStreak;
+        if (state.calmStreak >= kServiceCalmConsecutiveScans) {
+            state.throttled = false;
+            state.spikeStreak = 0;
+            state.calmStreak = 0;
+            return ServiceSpikeDecision::Restore;
+        }
+    } else {
+        state.calmStreak = 0;
+    }
+    return ServiceSpikeDecision::None;
+}
+
+const wchar_t* PriorityClassName(DWORD priorityClass) {
+    switch (priorityClass) {
+    case IDLE_PRIORITY_CLASS: return L"IDLE";
+    case BELOW_NORMAL_PRIORITY_CLASS: return L"BELOW_NORMAL";
+    case NORMAL_PRIORITY_CLASS: return L"NORMAL";
+    case ABOVE_NORMAL_PRIORITY_CLASS: return L"ABOVE_NORMAL";
+    case HIGH_PRIORITY_CLASS: return L"HIGH";
+    case REALTIME_PRIORITY_CLASS: return L"REALTIME";
+    default: return L"UNKNOWN";
+    }
+}
+
 bool IsBypassProcessName(const wchar_t* processName) {
     if (!processName || processName[0] == L'\0') return true;
     static constexpr const wchar_t* kBypass[] = {
