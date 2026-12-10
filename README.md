@@ -38,10 +38,12 @@ Available as both a **standalone single-executable portable build** and a **guid
 
 - **Foreground Smoothness & Desktop Responsiveness**: Boosts active foreground applications with full CPU performance and immediate priority while reducing background contention.
 - **Startup Grace & Background Throttle Delay**: Configurable 7-second default grace period on app launch and switch delay (On / Off / Custom 1–60 sec + Reset Defaults in Settings) for stutter-free multitasking.
-- **Dynamic EcoQoS**: Throttles inactive background applications into Windows Efficiency Mode to reduce CPU load and heat, with built-in audio/input protection.
+- **Dynamic EcoQoS**: Throttles inactive background applications into Windows Efficiency Mode to reduce CPU load and heat, with built-in audio/input and high-priority app protection.
+- **Dynamic Session 0 Service Spike Protection**: Monitors non-Windows third-party services for sustained CPU spikes (`>= 10%` system CPU or `>= 50%` of one core for ~10s) and temporarily applies EcoQoS + `IDLE` priority, automatically restoring once calm (~15s).
+- **Opt-In Experimental Controls**: Optional **Experimental** tab (all disabled by default) with Timer Resolution Coalescing, Background Memory Priority (`MEMORY_PRIORITY_VERY_LOW`), and WASAPI Active Audio Session Protection.
 - **Adaptive Power Modes**: Auto (battery only on laptops), Always on (default on desktop systems for maximum responsiveness), or Off.
 - **Smart Whitelist**: Keep selected apps running at unrestricted speed. Add executables or Start Menu shortcuts (`.lnk`) directly.
-- **Single Native Binary**: UI, background service, and session event agent are hosted in a single lightweight C++ binary with no dependencies or runtimes.
+- **Single Native Binary**: UI, background service, and session event agent are hosted in a single lightweight C++20 binary with no external runtimes.
 - **Privacy-First**: No telemetry, no background network calls, and 100% local configuration.
 
 ---
@@ -77,9 +79,10 @@ Get the latest installer or standalone portable executable:
 git clone https://github.com/DARKBOYJYOTI/EnergyStar.git
 cd EnergyStar
 
-# Configure and build for x64
-cmake -S Native -B build -A x64
+# Configure, build, and run unit tests for x64
+cmake -S Native -B build -A x64 -DBUILD_TESTING=ON
 cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
 
 # Built binary: build/bin/EnergyStar.exe
 ```
@@ -88,9 +91,11 @@ For ARM64, replace `-A x64` with `-A ARM64`.
 
 ### Project Structure
 - `Native/Main.cpp`: Entry point routing between UI, service, and agent modes.
-- `Native/UI/`: Native Win32 property sheet UI with Segoe UI styling.
-- `Native/Service/`: Core Windows service managing EcoQoS and process priority states.
-- `Native/Agent/`: Lightweight user session helper monitoring foreground window focus.
+- `Native/Core/`: Pure C++20 policy, config, process-tree, CPU-spike hysteresis, and overlapped pipe helpers.
+- `Native/UI/`: Native Win32 property sheet UI (`Power`, `Whitelist`, `Settings`, `Experimental`, `Help`, `About`).
+- `Native/Service/`: Core Windows service managing EcoQoS, process priority, and Session 0 spike protection.
+- `Native/Agent/`: Lightweight user session helper monitoring foreground window focus and active WASAPI audio sessions.
+- `Native/Tests/`: Zero-dependency CTest unit test suite (`CoreTests.cpp`).
 - `Package/`: Inno Setup installer packaging script.
 
 ---

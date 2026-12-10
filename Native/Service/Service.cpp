@@ -360,6 +360,11 @@ void Throttle(DWORD pid) {
     if (!process) return;
     DWORD original = GetPriorityClass(process);
     if (!original) { CloseHandle(process); return; }
+    // Respect latency-critical apps (e.g. OBS, audio DAWs, VR runtimes) that explicitly elevated priority.
+    if (original == HIGH_PRIORITY_CLASS || original == REALTIME_PRIORITY_CLASS) {
+        CloseHandle(process);
+        return;
+    }
     FILETIME created{}, exited{}, kernel{}, user{};
     if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) { CloseHandle(process); return; }
 
@@ -483,7 +488,7 @@ bool ThrottleDynamicService(DWORD pid, const std::wstring& procName, const FILET
     return false;
 }
 
-void EvaluateSession0Service(DWORD pid, ULONGLONG nowFtU64) {
+void EvaluateSession0Service(DWORD pid, ULONGLONG nowFtU64, ULONGLONG nowMono100ns) {
     if (pid == 0 || pid == 4 || IsExcluded(pid)) return;
 
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -512,10 +517,10 @@ void EvaluateSession0Service(DWORD pid, ULONGLONG nowFtU64) {
 
     const ULONGLONG procTime100ns = FileTimeToU64(kernel) + FileTimeToU64(user);
     auto& sample = g_serviceSamples[pid];
-    if (sample.wallTime100ns == 0 || CompareFileTime(&created, &sample.created) != 0) {
+    if (sample.wallTime100ns == 0 || nowMono100ns < sample.wallTime100ns || CompareFileTime(&created, &sample.created) != 0) {
         sample.created = created;
         sample.procTime100ns = procTime100ns;
-        sample.wallTime100ns = nowFtU64;
+        sample.wallTime100ns = nowMono100ns;
         sample.spike = energystar::core::ServiceSpikeState{};
         sample.spike.throttled = alreadyManaged;
         return;
@@ -523,7 +528,7 @@ void EvaluateSession0Service(DWORD pid, ULONGLONG nowFtU64) {
 
     const auto metrics = energystar::core::ComputeProcessCpuMetrics(
         sample.procTime100ns, procTime100ns,
-        sample.wallTime100ns, nowFtU64,
+        sample.wallTime100ns, nowMono100ns,
         g_logicalCpuCount);
     if (!metrics.valid) {
         // Too soon since last sample (e.g. ETW wake-up < 1s); preserve baseline.
@@ -531,7 +536,7 @@ void EvaluateSession0Service(DWORD pid, ULONGLONG nowFtU64) {
     }
 
     sample.procTime100ns = procTime100ns;
-    sample.wallTime100ns = nowFtU64;
+    sample.wallTime100ns = nowMono100ns;
     sample.spike.throttled = alreadyManaged;
 
     const auto decision = energystar::core::EvaluateServiceSpike(metrics, sample.spike);
@@ -699,6 +704,10 @@ void ScanProcesses() {
     FILETIME nowFt{};
     GetSystemTimeAsFileTime(&nowFt);
     const ULONGLONG nowFtU64 = FileTimeToU64(nowFt);
+    ULONGLONG nowMono100ns = 0;
+    if (!QueryUnbiasedInterruptTime(&nowMono100ns)) {
+        nowMono100ns = GetTickCount64() * 10000ULL;
+    }
 
     auto tree = GetProcessTree();
     std::unordered_map<DWORD, DWORD> foreground;
@@ -760,7 +769,7 @@ void ScanProcesses() {
         DWORD ownerSession = 0;
         if (!ProcessIdToSessionId(entry.th32ProcessID, &ownerSession)) continue;
         if (ownerSession == 0) {
-            EvaluateSession0Service(entry.th32ProcessID, nowFtU64);
+            EvaluateSession0Service(entry.th32ProcessID, nowFtU64, nowMono100ns);
         } else if (activeSessions.contains(ownerSession)) {
             const auto found = foregroundTrees.find(ownerSession);
             if (found == foregroundTrees.end()) {
@@ -1019,16 +1028,24 @@ DWORD WINAPI PipeThread(void*) {
         return 1;
     }
 
+    // Create a single persistent pipe instance with FILE_FLAG_FIRST_PIPE_INSTANCE and
+    // nMaxInstances = 1 to prevent named-pipe squatting and eliminate connection gaps between requests.
+    HANDLE pipe = INVALID_HANDLE_VALUE;
     while (WaitForSingleObject(g_stopEvent, 0) != WAIT_OBJECT_0) {
-        HANDLE pipe = CreateNamedPipeW(kPipeName,
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        pipe = CreateNamedPipeW(kPipeName,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES, sizeof(PipeMessage), sizeof(PipeMessage), 1000, descriptor ? &attributes : nullptr);
-        if (pipe == INVALID_HANDLE_VALUE) {
-            if (WaitForSingleObject(g_stopEvent, 500) == WAIT_OBJECT_0) break;
-            continue;
-        }
+            1, sizeof(PipeMessage), sizeof(PipeMessage), 1000, descriptor ? &attributes : nullptr);
+        if (pipe != INVALID_HANDLE_VALUE) break;
+        if (WaitForSingleObject(g_stopEvent, 500) == WAIT_OBJECT_0) break;
+    }
+    if (pipe == INVALID_HANDLE_VALUE) {
+        CloseHandle(ioEvent);
+        if (descriptor) LocalFree(descriptor);
+        return 1;
+    }
 
+    while (WaitForSingleObject(g_stopEvent, 0) != WAIT_OBJECT_0) {
         OVERLAPPED connectOv{};
         connectOv.hEvent = ioEvent;
         ResetEvent(ioEvent);
@@ -1155,9 +1172,9 @@ DWORD WINAPI PipeThread(void*) {
             FlushFileBuffers(pipe);
             DisconnectNamedPipe(pipe);
         }
-        CloseHandle(pipe);
     }
 
+    CloseHandle(pipe);
     CloseHandle(ioEvent);
     if (descriptor) LocalFree(descriptor);
     return 0;
