@@ -290,21 +290,15 @@ void Restore(DWORD pid, bool logRestore = true, bool boost = false) {
         return;
     }
     BOOL qosRestored = TRUE;
-    if (it->second.qosApplied) {
+    if (it->second.qosApplied || it->second.timerCoalesced) {
         PROCESS_POWER_THROTTLING_STATE state{};
         state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-        // HighQoS (ControlMask = EXECUTION_SPEED, StateMask = 0) when boosting foreground;
-        // OS DefaultQoS (ControlMask = 0, StateMask = 0) when restoring on off/whitelist/stop.
-        state.ControlMask = boost ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
+        // Single SetProcessInformation call replaces the entire ProcessPowerThrottling state:
+        // - boost: HighQoS (EXECUTION_SPEED forced off) + timer coalescing returned to OS default.
+        // - restore: both EcoQoS and timer coalescing returned to OS default (0/0).
+        state.ControlMask = (boost && it->second.qosApplied) ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
         state.StateMask = 0;
         qosRestored = SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state));
-    }
-    if (it->second.timerCoalesced) {
-        PROCESS_POWER_THROTTLING_STATE timerState{};
-        timerState.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-        timerState.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-        timerState.StateMask = 0;
-        SetProcessInformation(process, ProcessPowerThrottling, &timerState, sizeof(timerState));
     }
     if (it->second.memoryPriorityApplied) {
         MEMORY_PRIORITY_INFORMATION memInfo{};
@@ -379,23 +373,30 @@ void Throttle(DWORD pid) {
         }
     }
 
-    PROCESS_POWER_THROTTLING_STATE state{};
-    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-    state.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-    BOOL qosApplied = SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state));
+    BOOL qosApplied = FALSE;
+    bool timerCoalesced = false;
+    if (g_expTimerCoalescing.load()) {
+        // SetProcessInformation(ProcessPowerThrottling) replaces the full mask on each call,
+        // so combine EcoQoS and timer coalescing in one call; fall back to EcoQoS-only on Win10.
+        PROCESS_POWER_THROTTLING_STATE combined{};
+        combined.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        combined.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        combined.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        if (SetProcessInformation(process, ProcessPowerThrottling, &combined, sizeof(combined))) {
+            qosApplied = TRUE;
+            timerCoalesced = true;
+        }
+    }
+    if (!qosApplied) {
+        PROCESS_POWER_THROTTLING_STATE state{};
+        state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        state.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        qosApplied = SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state));
+    }
     const DWORD backgroundPriority = PreferBelowNormalPriority(process) ? kSafeBackgroundPriority : kEfficiencyPriority;
     BOOL priorityApplied = SetPriorityClass(process, backgroundPriority);
     DWORD prioErr = priorityApplied ? 0 : GetLastError();
-
-    bool timerCoalesced = false;
-    if (g_expTimerCoalescing.load()) {
-        PROCESS_POWER_THROTTLING_STATE timerState{};
-        timerState.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-        timerState.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-        timerState.StateMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-        timerCoalesced = SetProcessInformation(process, ProcessPowerThrottling, &timerState, sizeof(timerState)) != FALSE;
-    }
 
     bool memoryPriorityApplied = false;
     ULONG originalMemPrio = MEMORY_PRIORITY_NORMAL;
@@ -590,16 +591,10 @@ void Boost(DWORD pid) {
     }
     PROCESS_POWER_THROTTLING_STATE state{};
     state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    // Single call sets HighQoS (EXECUTION_SPEED=0) and clears IGNORE_TIMER_RESOLUTION back to OS default.
     state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
     state.StateMask = 0;
     BOOL qosOff = SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state));
-    if (hadTimerCoalesced) {
-        PROCESS_POWER_THROTTLING_STATE timerState{};
-        timerState.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-        timerState.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-        timerState.StateMask = 0;
-        SetProcessInformation(process, ProcessPowerThrottling, &timerState, sizeof(timerState));
-    }
     if (hadMemoryPriority) {
         MEMORY_PRIORITY_INFORMATION memInfo{};
         memInfo.MemoryPriority = MEMORY_PRIORITY_NORMAL;
@@ -1371,8 +1366,9 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
                             if (!timerOn && mp.timerCoalesced) {
                                 PROCESS_POWER_THROTTLING_STATE ts{};
                                 ts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-                                ts.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-                                ts.StateMask = 0;
+                                // Preserve EcoQoS (0x1) while returning IGNORE_TIMER_RESOLUTION (0x4) to OS default.
+                                ts.ControlMask = mp.qosApplied ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
+                                ts.StateMask = mp.qosApplied ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
                                 SetProcessInformation(proc, ProcessPowerThrottling, &ts, sizeof(ts));
                                 mp.timerCoalesced = false;
                             }
