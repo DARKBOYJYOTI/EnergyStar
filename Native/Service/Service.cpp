@@ -79,7 +79,7 @@ std::wstring g_windowsDir;
 DWORD g_logicalCpuCount = 1;
 bool g_wasActive = false;
 std::unordered_map<DWORD, DWORD> g_foregroundPids;
-std::unordered_map<DWORD, DWORD> g_previousForegroundPids;
+std::unordered_map<DWORD, std::unordered_set<DWORD>> g_previousForegroundPids;
 bool g_scanLogged = false;
 std::mutex g_traceDebounceLock;
 ULONGLONG g_lastProcessEventMs = 0;
@@ -840,7 +840,7 @@ void ScanProcesses() {
 }
 
 void ApplyForegroundChanges() {
-    std::unordered_map<DWORD, DWORD> previous;
+    std::unordered_map<DWORD, std::unordered_set<DWORD>> previous;
     {
         std::lock_guard guard(g_lock);
         previous.swap(g_previousForegroundPids);
@@ -848,7 +848,7 @@ void ApplyForegroundChanges() {
     if (previous.empty()) return;
 
     auto tree = GetProcessTree();
-    for (const auto& [session, prevPid] : previous) {
+    for (const auto& [session, prevPids] : previous) {
         DWORD currentPid = 0;
         {
             std::lock_guard guard(g_lock);
@@ -867,11 +867,13 @@ void ApplyForegroundChanges() {
             Boost(pid);
         }
 
-        if (!prevPid || prevPid == currentPid) continue;
         std::unordered_set<DWORD> previousTree;
-        previousTree.insert(prevPid);
-        if (ShouldExpandForegroundTree(prevPid)) {
-            for (DWORD child : GetDescendants(prevPid, tree.children)) previousTree.insert(child);
+        for (DWORD prevPid : prevPids) {
+            if (!prevPid || prevPid == currentPid) continue;
+            previousTree.insert(prevPid);
+            if (ShouldExpandForegroundTree(prevPid)) {
+                for (DWORD child : GetDescendants(prevPid, tree.children)) previousTree.insert(child);
+            }
         }
         const DWORD throttleDelaySec = g_throttleDelaySec.load();
         const ULONGLONG nowMs = GetTickCount64();
@@ -974,6 +976,7 @@ bool SaveConfig(const PipeMessage& input) {
     }
     LoadConfig();
     g_configChanged = true;
+    if (g_processEvent) SetEvent(g_processEvent);
     if (loggingJustEnabled) {
         Log(L"INFO", L"[SYSTEM] Logging enabled. Log file: " + (std::filesystem::path(g_dataDir) / L"EnergyStar.log").wstring());
     }
@@ -1074,7 +1077,7 @@ DWORD WINAPI PipeThread(void*) {
                                 auto it = g_foregroundPids.find(processSession);
                                 if (it != g_foregroundPids.end()) prevPid = it->second;
                                 g_foregroundPids[processSession] = request.foregroundPid;
-                                g_previousForegroundPids[processSession] = prevPid;
+                                g_previousForegroundPids[processSession].insert(prevPid);
                             }
                             if (prevPid != request.foregroundPid) {
                                 SetEvent(g_foregroundEvent);
@@ -1095,7 +1098,11 @@ DWORD WINAPI PipeThread(void*) {
                             std::unordered_set<DWORD> nextPids;
                             const DWORD count = std::min<DWORD>(request.audioPidCount, kMaxAudioPids);
                             for (DWORD i = 0; i < count; ++i) {
-                                if (request.audioPids[i] != 0) nextPids.insert(request.audioPids[i]);
+                                const DWORD candidatePid = request.audioPids[i];
+                                DWORD pidSession = 0;
+                                if (candidatePid != 0 && ProcessIdToSessionId(candidatePid, &pidSession) && pidSession == sessionId) {
+                                    nextPids.insert(candidatePid);
+                                }
                             }
                             std::vector<DWORD> added;
                             std::vector<DWORD> removed;
@@ -1674,8 +1681,7 @@ bool StopEnergyStarService() {
         CloseServiceHandle(scm);
         return false;
     }
-    SERVICE_STATUS status{};
-    bool ok = ControlService(service, SERVICE_CONTROL_STOP, &status) != FALSE || GetLastError() == ERROR_SERVICE_NOT_ACTIVE;
+    const bool ok = StopServiceHandle(service, 15000);
     CloseServiceHandle(service);
     CloseServiceHandle(scm);
     return ok;

@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release Tag (e.g. v2.0.0-beta.3)'
+        description: 'Release Tag (e.g. v2.0.0-beta.5)'
         required: true
-        default: 'v2.0.0-beta.3'
+        default: 'v2.0.0-beta.5'
         type: string
       prerelease:
         description: 'Mark as Pre-release'
@@ -133,11 +133,13 @@ jobs:
           | **EnergyStar-portable-ARM64.exe** | ARM64 | Standalone Portable |
 
           ### 🚀 What's New
-          - **Configurable Startup Grace & Background Throttle Delay**: Defaults to **7 seconds** for both Startup Grace (prevents throttling apps while launching) and Background Throttle Delay (prevents jitter during quick Alt+Tab switching or popups). Choose **On (7 sec)**, **Off**, or **Custom (1–60 sec)** in Settings, plus a **Reset Defaults** option.
-          - **Desktop & Taskbar Focus Fix**: Clicking the Desktop, Taskbar, Start Menu, or File Explorer (`explorer.exe` and shell hosts) no longer un-throttles unrelated background applications.
-          - **Audio & Input Protection**: Built-in bypass for Windows audio isolation/APO (`audiodg.exe`, `Nahimic*`, `RtkAudUService64.exe`) and Windows 11 input (`TextInputHost.exe`) to prevent audio crackling and typing lag, while keeping browsers (`msedge.exe`, `firefox.exe`) and Widgets eligible for background battery savings unless whitelisted.
-          - **Service & EcoQoS Reliability**: Overlapped Named Pipe server for instant clean service shutdown, OS DefaultQoS restoration when turned Off/stopped/whitelisted, cycle-safe process tree traversal, PID-reuse guards, and unminimize focus detection (`EVENT_SYSTEM_MINIMIZEEND`).
-          - **UI, DPI & Storage Polish**: Per-Monitor V2 DPI awareness, embedded binary version metadata, UTF-8 configuration/whitelist I/O for Unicode user paths, automatic 5 MB log rotation, and zero-dependency CTest unit tests in CI.
+          - **Dynamic Session 0 Service CPU-Spike Protection**: Automatically monitors third-party Session 0 services for sustained CPU spikes (`>= 10%` system CPU or `>= 50%` of one core for ~10s) and temporarily applies EcoQoS + `IDLE` priority, restoring automatically once calm (~15s). Core Windows services under `C:\Windows\*` and built-in system processes are never throttled.
+          - **New Experimental Tab (All Opt-In, Default OFF)**:
+            - **Timer resolution coalescing**: Combines `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` with EcoQoS in a single `SetProcessInformation` call (with Windows 10 fallback) for deeper CPU idle states.
+            - **Background memory priority**: Lowers throttled background apps to `MEMORY_PRIORITY_VERY_LOW` under load and restores original priority on focus or toggle-off.
+            - **Active audio session protection**: Uses Core Audio WASAPI (`IAudioSessionManager2`) to exempt background apps (including multi-process browser/Electron audio trees) while audio playback is active, with zero polling overhead when disabled.
+          - **Refined Bypass & Safe-Background Policies**: Trimmed built-in bypass to 12 essential OS/compositor/audio/input processes (`audiodg.exe`, `dwm.exe`, `explorer.exe`, `TextInputHost.exe`, etc.) and expanded safe-background (`BELOW_NORMAL` + EcoQoS) handling for shell hosts.
+          - **Structured Diagnostics & Reliability**: Upgraded `[SYSTEM]`, `[CONFIG]`, `[APP]`, `[SERVICE]`, and `[EXPERIMENTAL]` structured logging with 5 MB rotation, instant config apply wakeup, clean synchronous `--stop` for installer upgrades, PID-reuse guards, and expanded CTest unit tests.
           '@
           $notes.Replace('__VERSION__', $version) | Set-Content -Path release-notes.md -Encoding utf8
 
