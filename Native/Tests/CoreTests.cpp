@@ -508,14 +508,14 @@ void TestOverlappedPipeAudioPidsHeaderRoundTrip() {
 
         PipeMessage req{};
         DWORD bytes = 0;
-        if (!PipeReadMessage(server, &req, sizeof(req), stopEvent, ioEvent, 2000, bytes)) return;
+        if (!energystar::core::PipeReadMessage(server, &req, sizeof(req), stopEvent, ioEvent, 2000, bytes)) return;
         if (bytes != kHeaderSize || req.magic != kProtocolMagic || req.action != PipeAction::AudioPids) return;
         if (req.audioSessionId != 1 || req.audioPidCount != 2 || req.audioPids[0] != 1111 || req.audioPids[1] != 2222) return;
 
         PipeMessage resp{};
         resp.expAudioProtection = 1;
         // AudioPids must reply with kHeaderSize so Agent's kHeaderSize ReadFile does not fail with ERROR_MORE_DATA.
-        serverOk = PipeWriteMessage(server, &resp, kHeaderSize, stopEvent, ioEvent, 2000);
+        serverOk = energystar::core::PipeWriteMessage(server, &resp, kHeaderSize, stopEvent, ioEvent, 2000);
         FlushFileBuffers(server);
         DisconnectNamedPipe(server);
     });
