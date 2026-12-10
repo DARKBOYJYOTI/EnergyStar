@@ -121,6 +121,19 @@ void TestConfigParsingAndFormatting() {
     EXPECT(FormatConfigText(PowerMode::Automatic, 0, false, 7, 7) == "mode=always\nlog=off\nstartup_grace=7\nthrottle_delay=7\n");
     EXPECT(FormatConfigText(PowerMode::Automatic, 1, true, 0, 99) == "mode=auto\nlog=on\nstartup_grace=0\nthrottle_delay=60\n");
     EXPECT(FormatConfigText(PowerMode::Off, 0, true, 10, 5) == "mode=off\nlog=off\nstartup_grace=10\nthrottle_delay=5\n");
+
+    // Experimental config defaults to off for legacy configs and round-trips cleanly
+    ExperimentalConfig exp{};
+    ParseConfigText("mode=auto\nlog=on\n", true, mode, logging, startupGrace, throttleDelay, &exp);
+    EXPECT(!exp.timerCoalescing && !exp.memoryPriority && !exp.audioProtection);
+
+    exp.timerCoalescing = true;
+    exp.memoryPriority = false;
+    exp.audioProtection = true;
+    const std::string expText = FormatConfigText(PowerMode::Automatic, 1, true, 7, 7, &exp);
+    ExperimentalConfig expParsed{};
+    ParseConfigText(expText, true, mode, logging, startupGrace, throttleDelay, &expParsed);
+    EXPECT(expParsed.timerCoalescing && !expParsed.memoryPriority && expParsed.audioProtection);
 }
 
 void TestStartupGraceAndBackgroundDelay() {

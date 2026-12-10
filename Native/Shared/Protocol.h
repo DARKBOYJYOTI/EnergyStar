@@ -4,13 +4,14 @@
 
 constexpr DWORD kProtocolMagic = 0x45535452;
 constexpr DWORD kMaxExclusions = 64;
+constexpr DWORD kMaxAudioPids = 32;
 constexpr DWORD kPathChars = MAX_PATH;
 constexpr DWORD kDefaultStartupGraceSec = 7;
 constexpr DWORD kDefaultThrottleDelaySec = 7;
 constexpr DWORD kMaxTimingSec = 60;
 constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\EnergyStar.Control";
 
-enum class PipeAction : DWORD { Status = 1, Configure = 2, Foreground = 3 };
+enum class PipeAction : DWORD { Status = 1, Configure = 2, Foreground = 3, AudioPids = 4 };
 enum class PowerMode : DWORD { Automatic = 0, AlwaysOn = 1, Off = 2 };
 
 struct PipeMessage {
@@ -24,6 +25,12 @@ struct PipeMessage {
     DWORD foregroundPid = 0;
     DWORD startupGraceSec = kDefaultStartupGraceSec;
     DWORD throttleDelaySec = kDefaultThrottleDelaySec;
+    DWORD expTimerCoalescing = 0;
+    DWORD expMemoryPriority = 0;
+    DWORD expAudioProtection = 0;
+    DWORD audioSessionId = 0;
+    DWORD audioPidCount = 0;
+    DWORD audioPids[kMaxAudioPids]{};
     DWORD exclusionCount = 0;
     wchar_t exclusions[kMaxExclusions][kPathChars]{};
 };

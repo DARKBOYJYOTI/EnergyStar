@@ -60,6 +60,22 @@ BEGIN
     LTEXT           "Portable: folder beside executable", -1, 14, 200, 184, 10
 END
 
+IDD_EXPERIMENTAL DIALOGEX 0, 0, 212, 224
+STYLE DS_SETFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
+CAPTION "Experimental"
+FONT 9, "Segoe UI", 400, 0, 0x0
+BEGIN
+    GROUPBOX        "Experimental power controls", -1, 7, 7, 198, 174
+    LTEXT           "Optional Windows power-management features. Disabled by default; activity is logged under [EXPERIMENTAL].", -1, 14, 20, 184, 24
+    CONTROL         "Timer resolution coalescing", IDC_EXP_TIMER, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 14, 48, 184, 10
+    LTEXT           "Ignore background high-resolution timer requests to allow deeper CPU idle states. Restored on focus.", -1, 24, 60, 174, 24
+    CONTROL         "Background memory priority", IDC_EXP_MEMORY, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 14, 88, 184, 10
+    LTEXT           "Lower background memory priority to Very Low so active apps retain physical RAM under load.", -1, 24, 100, 174, 24
+    CONTROL         "Active audio session protection", IDC_EXP_AUDIO, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 14, 128, 184, 10
+    LTEXT           "Automatically exempt background processes with active audio playback sessions from throttling.", -1, 24, 140, 174, 24
+    PUSHBUTTON      "Disable All Experimental", IDC_EXP_RESET, 14, 192, 104, 14
+END
+
 IDD_HELP DIALOGEX 0, 0, 212, 224
 STYLE DS_SETFONT | WS_CHILD | WS_DISABLED | WS_CAPTION
 CAPTION "Help"

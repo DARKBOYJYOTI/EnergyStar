@@ -28,6 +28,9 @@ HBRUSH g_whiteBrush{};
 bool g_serviceOk{};
 bool g_active{};
 bool g_logging{};
+bool g_expTimerCoalescing{};
+bool g_expMemoryPriority{};
+bool g_expAudioProtection{};
 PowerMode g_mode = PowerMode::Automatic;
 DWORD g_startupGraceSec = kDefaultStartupGraceSec;
 DWORD g_throttleDelaySec = kDefaultThrottleDelaySec;
@@ -312,6 +315,9 @@ void LoadSettings() {
     g_active = message.enabled != 0;
     g_startupGraceSec = energystar::core::ClampTimingSeconds(message.startupGraceSec);
     g_throttleDelaySec = energystar::core::ClampTimingSeconds(message.throttleDelaySec);
+    g_expTimerCoalescing = message.expTimerCoalescing != 0;
+    g_expMemoryPriority = message.expMemoryPriority != 0;
+    g_expAudioProtection = message.expAudioProtection != 0;
     g_exclusions.clear();
     for (DWORD i = 0; i < message.exclusionCount && i < kMaxExclusions; ++i)
         g_exclusions.emplace_back(message.exclusions[i]);
@@ -336,6 +342,9 @@ bool SaveSettings(HWND owner) {
     message.logging = g_logging ? 1 : 0;
     message.startupGraceSec = energystar::core::ClampTimingSeconds(g_startupGraceSec);
     message.throttleDelaySec = energystar::core::ClampTimingSeconds(g_throttleDelaySec);
+    message.expTimerCoalescing = g_expTimerCoalescing ? 1 : 0;
+    message.expMemoryPriority = g_expMemoryPriority ? 1 : 0;
+    message.expAudioProtection = g_expAudioProtection ? 1 : 0;
     message.exclusionCount = static_cast<DWORD>(std::min<size_t>(g_exclusions.size(), kMaxExclusions));
     for (DWORD i = 0; i < message.exclusionCount; ++i) wcscpy_s(message.exclusions[i], g_exclusions[i].c_str());
     if (!CallService(message)) {
@@ -651,6 +660,10 @@ INT_PTR CALLBACK PageProc(HWND page, UINT message, WPARAM wParam, LPARAM lParam,
             CheckDlgButton(page, IDC_LOGGING, g_logging ? BST_CHECKED : BST_UNCHECKED);
             UpdateServiceUi(page);
             SetTimer(page, kStatusTimer, 3000, nullptr);
+        } else if (pageId == IDD_EXPERIMENTAL) {
+            CheckDlgButton(page, IDC_EXP_TIMER, g_expTimerCoalescing ? BST_CHECKED : BST_UNCHECKED);
+            CheckDlgButton(page, IDC_EXP_MEMORY, g_expMemoryPriority ? BST_CHECKED : BST_UNCHECKED);
+            CheckDlgButton(page, IDC_EXP_AUDIO, g_expAudioProtection ? BST_CHECKED : BST_UNCHECKED);
         } else if (pageId == IDD_HELP) {
             SetDlgItemTextW(page, IDC_HELP_TEXT, kHelpText);
         } else if (pageId == IDD_ABOUT) {
@@ -744,6 +757,27 @@ INT_PTR CALLBACK PageProc(HWND page, UINT message, WPARAM wParam, LPARAM lParam,
                 SyncSettingsTimingUi(page);
                 PropSheet_Changed(GetParent(page), page);
             }
+            return TRUE;
+        case IDC_EXP_TIMER:
+            g_expTimerCoalescing = (IsDlgButtonChecked(page, IDC_EXP_TIMER) == BST_CHECKED);
+            PropSheet_Changed(GetParent(page), page);
+            return TRUE;
+        case IDC_EXP_MEMORY:
+            g_expMemoryPriority = (IsDlgButtonChecked(page, IDC_EXP_MEMORY) == BST_CHECKED);
+            PropSheet_Changed(GetParent(page), page);
+            return TRUE;
+        case IDC_EXP_AUDIO:
+            g_expAudioProtection = (IsDlgButtonChecked(page, IDC_EXP_AUDIO) == BST_CHECKED);
+            PropSheet_Changed(GetParent(page), page);
+            return TRUE;
+        case IDC_EXP_RESET:
+            g_expTimerCoalescing = false;
+            g_expMemoryPriority = false;
+            g_expAudioProtection = false;
+            CheckDlgButton(page, IDC_EXP_TIMER, BST_UNCHECKED);
+            CheckDlgButton(page, IDC_EXP_MEMORY, BST_UNCHECKED);
+            CheckDlgButton(page, IDC_EXP_AUDIO, BST_UNCHECKED);
+            PropSheet_Changed(GetParent(page), page);
             return TRUE;
         case IDC_MODE_AUTO:
             if (!HasSystemBattery()) return TRUE;
@@ -902,6 +936,10 @@ INT_PTR CALLBACK PageProc(HWND page, UINT message, WPARAM wParam, LPARAM lParam,
                 CheckDlgButton(page, IDC_LOGGING, g_logging ? BST_CHECKED : BST_UNCHECKED);
                 SyncSettingsTimingUi(page);
                 UpdateServiceUi(page);
+            } else if (pageId == IDD_EXPERIMENTAL) {
+                CheckDlgButton(page, IDC_EXP_TIMER, g_expTimerCoalescing ? BST_CHECKED : BST_UNCHECKED);
+                CheckDlgButton(page, IDC_EXP_MEMORY, g_expMemoryPriority ? BST_CHECKED : BST_UNCHECKED);
+                CheckDlgButton(page, IDC_EXP_AUDIO, g_expAudioProtection ? BST_CHECKED : BST_UNCHECKED);
             }
             SetWindowLongPtrW(page, DWLP_MSGRESULT, 0);
             return TRUE;
@@ -938,6 +976,10 @@ INT_PTR CALLBACK WhitelistPageProc(HWND page, UINT message, WPARAM wParam, LPARA
 
 INT_PTR CALLBACK SettingsPageProc(HWND page, UINT message, WPARAM wParam, LPARAM lParam) {
     return PageProc(page, message, wParam, lParam, IDD_SETTINGS);
+}
+
+INT_PTR CALLBACK ExperimentalPageProc(HWND page, UINT message, WPARAM wParam, LPARAM lParam) {
+    return PageProc(page, message, wParam, lParam, IDD_EXPERIMENTAL);
 }
 
 INT_PTR CALLBACK HelpPageProc(HWND page, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -987,10 +1029,10 @@ int RunUiProcess(HINSTANCE instance) {
     g_whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
     LoadSettings();
 
-    PROPSHEETPAGEW pages[5]{};
-    const int templates[5] = { IDD_POWER, IDD_WHITELIST, IDD_SETTINGS, IDD_HELP, IDD_ABOUT };
-    const DLGPROC procs[5] = { PowerPageProc, WhitelistPageProc, SettingsPageProc, HelpPageProc, AboutPageProc };
-    for (int i = 0; i < 5; ++i) {
+    PROPSHEETPAGEW pages[6]{};
+    const int templates[6] = { IDD_POWER, IDD_WHITELIST, IDD_SETTINGS, IDD_EXPERIMENTAL, IDD_HELP, IDD_ABOUT };
+    const DLGPROC procs[6] = { PowerPageProc, WhitelistPageProc, SettingsPageProc, ExperimentalPageProc, HelpPageProc, AboutPageProc };
+    for (int i = 0; i < 6; ++i) {
         pages[i].dwSize = sizeof(PROPSHEETPAGEW);
         pages[i].hInstance = instance;
         pages[i].pszTemplate = MAKEINTRESOURCEW(templates[i]);
@@ -1005,7 +1047,7 @@ int RunUiProcess(HINSTANCE instance) {
     sheet.hInstance = instance;
     sheet.hIcon = icon;
     sheet.pszCaption = L"EnergyStar";
-    sheet.nPages = 5;
+    sheet.nPages = 6;
     sheet.nStartPage = 0;
     sheet.ppsp = pages;
     sheet.pfnCallback = SheetCallback;

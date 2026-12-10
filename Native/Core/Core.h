@@ -86,13 +86,19 @@ std::string WideToUtf8(std::wstring_view wide);
 // Clamps timing seconds into the valid range [0, kMaxTimingSec].
 DWORD ClampTimingSeconds(DWORD seconds);
 
+struct ExperimentalConfig {
+    bool timerCoalescing = false;
+    bool memoryPriority = false;
+    bool audioProtection = false;
+};
+
 // Parses EnergyStar.conf (UTF-8, LF or CRLF, optional UTF-8 BOM).
 void ParseConfigText(std::string_view utf8Content, bool hasBattery, PowerMode& mode, DWORD& logging,
-    DWORD& startupGraceSec, DWORD& throttleDelaySec);
+    DWORD& startupGraceSec, DWORD& throttleDelaySec, ExperimentalConfig* experimental = nullptr);
 
 // Formats EnergyStar.conf as UTF-8.
 std::string FormatConfigText(PowerMode mode, DWORD logging, bool hasBattery,
-    DWORD startupGraceSec, DWORD throttleDelaySec);
+    DWORD startupGraceSec, DWORD throttleDelaySec, const ExperimentalConfig* experimental = nullptr);
 
 // Returns true if a process created at `processCreated100ns` is still within its startup grace period.
 bool IsWithinStartupGrace(ULONGLONG processCreated100ns, ULONGLONG now100ns, DWORD startupGraceSec);

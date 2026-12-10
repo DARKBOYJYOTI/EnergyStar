@@ -25,6 +25,10 @@
 #pragma comment(lib, "Wtsapi32.lib")
 #pragma comment(lib, "Userenv.lib")
 
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
+
 namespace {
 constexpr DWORD kEfficiencyPriority = IDLE_PRIORITY_CLASS;
 constexpr DWORD kSafeBackgroundPriority = BELOW_NORMAL_PRIORITY_CLASS;
@@ -47,6 +51,9 @@ struct ManagedProcess {
     bool priorityApplied{};
     bool qosApplied{};
     bool dynamicService{};
+    bool timerCoalesced{};
+    bool memoryPriorityApplied{};
+    ULONG originalMemoryPriority{ MEMORY_PRIORITY_NORMAL };
 };
 struct ServiceSample {
     FILETIME created{};
@@ -57,11 +64,15 @@ struct ServiceSample {
 std::unordered_map<DWORD, ManagedProcess> g_managed;
 std::unordered_map<DWORD, ULONGLONG> g_backgroundSince;
 std::unordered_map<DWORD, ServiceSample> g_serviceSamples;
+std::unordered_map<DWORD, std::unordered_set<DWORD>> g_audioPids;
 std::unordered_map<DWORD, HANDLE> g_agents;
 HANDLE g_jobObject{};
 std::atomic<DWORD> g_managedCount{};
 std::atomic<DWORD> g_startupGraceSec{ kDefaultStartupGraceSec };
 std::atomic<DWORD> g_throttleDelaySec{ kDefaultThrottleDelaySec };
+std::atomic<bool> g_expTimerCoalescing{ false };
+std::atomic<bool> g_expMemoryPriority{ false };
+std::atomic<bool> g_expAudioProtection{ false };
 std::atomic<bool> g_configChanged{};
 std::wstring g_dataDir;
 std::wstring g_windowsDir;
@@ -72,6 +83,15 @@ std::unordered_map<DWORD, DWORD> g_previousForegroundPids;
 bool g_scanLogged = false;
 std::mutex g_traceDebounceLock;
 ULONGLONG g_lastProcessEventMs = 0;
+
+bool IsAudiblePid(DWORD pid) {
+    if (!g_expAudioProtection.load() || pid == 0) return false;
+    std::lock_guard guard(g_lock);
+    for (const auto& [session, pids] : g_audioPids) {
+        if (pids.contains(pid)) return true;
+    }
+    return false;
+}
 
 std::wstring FormatPercent(double value) {
     wchar_t buf[32]{};
@@ -279,6 +299,18 @@ void Restore(DWORD pid, bool logRestore = true, bool boost = false) {
         state.StateMask = 0;
         qosRestored = SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state));
     }
+    if (it->second.timerCoalesced) {
+        PROCESS_POWER_THROTTLING_STATE timerState{};
+        timerState.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        timerState.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        timerState.StateMask = 0;
+        SetProcessInformation(process, ProcessPowerThrottling, &timerState, sizeof(timerState));
+    }
+    if (it->second.memoryPriorityApplied) {
+        MEMORY_PRIORITY_INFORMATION memInfo{};
+        memInfo.MemoryPriority = boost ? MEMORY_PRIORITY_NORMAL : it->second.originalMemoryPriority;
+        SetProcessInformation(process, ProcessMemoryPriority, &memInfo, sizeof(memInfo));
+    }
     DWORD priority = it->second.priority;
     if (boost && (priority == IDLE_PRIORITY_CLASS || priority == BELOW_NORMAL_PRIORITY_CLASS)) {
         priority = NORMAL_PRIORITY_CLASS;
@@ -292,10 +324,13 @@ void Restore(DWORD pid, bool logRestore = true, bool boost = false) {
     if (logRestore && changed && IsLoggingEnabled()) {
         try {
             const wchar_t* tag = it->second.dynamicService ? L"[SERVICE] " : L"[APP] ";
+            std::wstring expSuffix;
+            if (it->second.timerCoalesced) expSuffix += L", timer_coalesce=restored";
+            if (it->second.memoryPriorityApplied) expSuffix += L", mem_prio=restored";
             Log(L"INFO", std::wstring(tag) + (boost ? L"Boosted " : L"Restored ") + GetProcessName(pid) +
                 L" (PID " + std::to_wstring(pid) + L", priority=" +
                 energystar::core::PriorityClassName(priority) +
-                L", ecoqos=" + (boost ? L"high" : L"default") + L").");
+                L", ecoqos=" + (boost ? L"high" : L"default") + expSuffix + L").");
         } catch (...) {
         }
     }
@@ -315,6 +350,7 @@ ULONGLONG FileTimeToU64(const FILETIME& ft) {
 
 void Throttle(DWORD pid) {
     if (!pid || IsExcluded(pid)) return;
+    if (IsAudiblePid(pid)) return;
     if (g_managed.contains(pid)) return;
 
     const DWORD throttleDelaySec = g_throttleDelaySec.load();
@@ -351,8 +387,34 @@ void Throttle(DWORD pid) {
     const DWORD backgroundPriority = PreferBelowNormalPriority(process) ? kSafeBackgroundPriority : kEfficiencyPriority;
     BOOL priorityApplied = SetPriorityClass(process, backgroundPriority);
     DWORD prioErr = priorityApplied ? 0 : GetLastError();
-    if (priorityApplied || qosApplied) {
-        g_managed[pid] = ManagedProcess{ original, created, priorityApplied != FALSE, qosApplied != FALSE, false };
+
+    bool timerCoalesced = false;
+    if (g_expTimerCoalescing.load()) {
+        PROCESS_POWER_THROTTLING_STATE timerState{};
+        timerState.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        timerState.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        timerState.StateMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        timerCoalesced = SetProcessInformation(process, ProcessPowerThrottling, &timerState, sizeof(timerState)) != FALSE;
+    }
+
+    bool memoryPriorityApplied = false;
+    ULONG originalMemPrio = MEMORY_PRIORITY_NORMAL;
+    if (g_expMemoryPriority.load()) {
+        MEMORY_PRIORITY_INFORMATION memInfo{};
+        if (GetProcessInformation(process, ProcessMemoryPriority, &memInfo, sizeof(memInfo)) &&
+            memInfo.MemoryPriority > MEMORY_PRIORITY_VERY_LOW) {
+            originalMemPrio = memInfo.MemoryPriority;
+            MEMORY_PRIORITY_INFORMATION lowMem{};
+            lowMem.MemoryPriority = MEMORY_PRIORITY_VERY_LOW;
+            memoryPriorityApplied = SetProcessInformation(process, ProcessMemoryPriority, &lowMem, sizeof(lowMem)) != FALSE;
+        }
+    }
+
+    if (priorityApplied || qosApplied || timerCoalesced || memoryPriorityApplied) {
+        g_managed[pid] = ManagedProcess{
+            original, created, priorityApplied != FALSE, qosApplied != FALSE,
+            false, timerCoalesced, memoryPriorityApplied, originalMemPrio
+        };
         g_managedCount = static_cast<DWORD>(g_managed.size());
         if (IsLoggingEnabled()) {
             try {
@@ -363,6 +425,11 @@ void Throttle(DWORD pid) {
                 Log(L"INFO", L"[APP] Throttled " + procName + L" (PID " + std::to_wstring(pid) +
                     L", priority=" + energystar::core::PriorityClassName(priorityApplied ? backgroundPriority : original) +
                     L", ecoqos=" + (qosApplied ? L"on" : L"unchanged") + L").");
+                if (timerCoalesced || memoryPriorityApplied) {
+                    Log(L"INFO", L"[EXPERIMENTAL] Applied to " + procName + L" (PID " + std::to_wstring(pid) +
+                        L", timer_coalesce=" + (timerCoalesced ? L"on" : L"off") +
+                        L", mem_prio=" + (memoryPriorityApplied ? L"VERY_LOW" : L"unchanged") + L").");
+                }
             } catch (...) {
             }
         }
@@ -506,6 +573,8 @@ void Boost(DWORD pid) {
     }
     bool sameProcess = false;
     DWORD savedOriginal = 0;
+    bool hadTimerCoalesced = false;
+    bool hadMemoryPriority = false;
     if (isManaged) {
         FILETIME created{}, exited{}, kernel{}, user{};
         sameProcess = GetProcessTimes(process, &created, &exited, &kernel, &user) &&
@@ -515,6 +584,8 @@ void Boost(DWORD pid) {
             g_managedCount = static_cast<DWORD>(g_managed.size());
         } else {
             savedOriginal = it->second.priority;
+            hadTimerCoalesced = it->second.timerCoalesced;
+            hadMemoryPriority = it->second.memoryPriorityApplied;
         }
     }
     PROCESS_POWER_THROTTLING_STATE state{};
@@ -522,6 +593,18 @@ void Boost(DWORD pid) {
     state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
     state.StateMask = 0;
     BOOL qosOff = SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state));
+    if (hadTimerCoalesced) {
+        PROCESS_POWER_THROTTLING_STATE timerState{};
+        timerState.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        timerState.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        timerState.StateMask = 0;
+        SetProcessInformation(process, ProcessPowerThrottling, &timerState, sizeof(timerState));
+    }
+    if (hadMemoryPriority) {
+        MEMORY_PRIORITY_INFORMATION memInfo{};
+        memInfo.MemoryPriority = MEMORY_PRIORITY_NORMAL;
+        SetProcessInformation(process, ProcessMemoryPriority, &memInfo, sizeof(memInfo));
+    }
     BOOL priorityOk = TRUE;
     const DWORD currentPriority = GetPriorityClass(process);
     const DWORD targetPriority = energystar::core::ComputeBoostPriority(currentPriority, sameProcess, savedOriginal);
@@ -533,8 +616,14 @@ void Boost(DWORD pid) {
         if (IsLoggingEnabled()) {
             try {
                 const DWORD finalPrio = targetPriority != 0 ? targetPriority : currentPriority;
-                Log(L"INFO", L"[APP] Boosted " + GetProcessName(pid) + L" (PID " + std::to_wstring(pid) +
+                std::wstring procName = GetProcessName(pid);
+                Log(L"INFO", L"[APP] Boosted " + procName + L" (PID " + std::to_wstring(pid) +
                     L", priority=" + energystar::core::PriorityClassName(finalPrio) + L", ecoqos=high).");
+                if (hadTimerCoalesced || hadMemoryPriority) {
+                    Log(L"INFO", L"[EXPERIMENTAL] Restored on boost for " + procName + L" (PID " + std::to_wstring(pid) +
+                        L", timer_coalesce=" + (hadTimerCoalesced ? L"restored" : L"n/a") +
+                        L", mem_prio=" + (hadMemoryPriority ? L"NORMAL" : L"n/a") + L").");
+                }
             } catch (...) {
             }
         }
@@ -655,6 +744,18 @@ void ScanProcesses() {
                     }
                 }
                 Restore(entry.th32ProcessID, false, true);
+            } else if (IsAudiblePid(entry.th32ProcessID)) {
+                if (g_managed.contains(entry.th32ProcessID)) {
+                    if (IsLoggingEnabled()) {
+                        try {
+                            Log(L"INFO", L"[EXPERIMENTAL] Audio protection: restoring " +
+                                GetProcessName(entry.th32ProcessID) + L" (PID " +
+                                std::to_wstring(entry.th32ProcessID) + L") while audio is active.");
+                        } catch (...) {
+                        }
+                    }
+                    Restore(entry.th32ProcessID, false, true);
+                }
             } else {
                 Throttle(entry.th32ProcessID);
             }
@@ -765,10 +866,17 @@ void LoadConfig() {
     const bool hasBattery = HasSystemBattery();
     std::string configText;
     ReadUtf8File(std::filesystem::path(g_dataDir) / L"EnergyStar.conf", configText);
+    energystar::core::ExperimentalConfig exp{};
     energystar::core::ParseConfigText(configText, hasBattery, g_config.mode, g_config.logging,
-        g_config.startupGraceSec, g_config.throttleDelaySec);
+        g_config.startupGraceSec, g_config.throttleDelaySec, &exp);
+    g_config.expTimerCoalescing = exp.timerCoalescing ? 1 : 0;
+    g_config.expMemoryPriority = exp.memoryPriority ? 1 : 0;
+    g_config.expAudioProtection = exp.audioProtection ? 1 : 0;
     g_startupGraceSec.store(g_config.startupGraceSec);
     g_throttleDelaySec.store(g_config.throttleDelaySec);
+    g_expTimerCoalescing.store(exp.timerCoalescing);
+    g_expMemoryPriority.store(exp.memoryPriority);
+    g_expAudioProtection.store(exp.audioProtection);
 
     g_config.exclusionCount = 0;
     std::string whitelistText;
@@ -808,8 +916,12 @@ bool SaveConfig(const PipeMessage& input) {
     const std::filesystem::path configTemp = std::filesystem::path(g_dataDir) / L"EnergyStar.conf.tmp";
     const std::filesystem::path listTemp = std::filesystem::path(g_dataDir) / L"whitelist.conf.tmp";
 
+    energystar::core::ExperimentalConfig exp{};
+    exp.timerCoalescing = input.expTimerCoalescing != 0;
+    exp.memoryPriority = input.expMemoryPriority != 0;
+    exp.audioProtection = input.expAudioProtection != 0;
     const std::string configUtf8 = energystar::core::FormatConfigText(
-        input.mode, input.logging, HasSystemBattery(), input.startupGraceSec, input.throttleDelaySec);
+        input.mode, input.logging, HasSystemBattery(), input.startupGraceSec, input.throttleDelaySec, &exp);
     if (!WriteUtf8File(configTemp, configUtf8)) return false;
 
     const std::string listUtf8 = energystar::core::FormatWhitelistText(validated);
@@ -834,17 +946,26 @@ bool SaveConfig(const PipeMessage& input) {
         DWORD grace = 0;
         DWORD delay = 0;
         DWORD excl = 0;
+        bool expTimer = false;
+        bool expMem = false;
+        bool expAudio = false;
         {
             std::lock_guard guard(g_lock);
             mode = g_config.mode;
             grace = g_config.startupGraceSec;
             delay = g_config.throttleDelaySec;
             excl = g_config.exclusionCount;
+            expTimer = g_config.expTimerCoalescing != 0;
+            expMem = g_config.expMemoryPriority != 0;
+            expAudio = g_config.expAudioProtection != 0;
         }
         Log(L"INFO", L"[CONFIG] Applied settings: mode=" + std::wstring(PowerModeName(mode)) +
             L", startup_grace=" + std::to_wstring(grace) + L"s" +
             L", throttle_delay=" + std::to_wstring(delay) + L"s" +
             L", whitelist=" + std::to_wstring(excl) + L" path(s).");
+        Log(L"INFO", L"[EXPERIMENTAL] Feature states: timer_coalescing=" + std::wstring(expTimer ? L"on" : L"off") +
+            L", memory_priority=" + (expMem ? L"on" : L"off") +
+            L", audio_protection=" + (expAudio ? L"on" : L"off") + L".");
     }
     return true;
 }
@@ -924,9 +1045,47 @@ DWORD WINAPI PipeThread(void*) {
                                 if (IsLoggingEnabled()) {
                                     try {
                                         if (prevPid != 0) {
-                                            Log(L"INFO", L"Foreground changed: throttling " + GetProcessName(prevPid) + L" (PID " + std::to_wstring(prevPid) + L").");
+                                            Log(L"INFO", L"[APP] Foreground changed: leaving " + GetProcessName(prevPid) + L" (PID " + std::to_wstring(prevPid) + L").");
                                         }
-                                        Log(L"INFO", L"Foreground: boosting " + GetProcessName(request.foregroundPid) + L" (PID " + std::to_wstring(request.foregroundPid) + L").");
+                                        Log(L"INFO", L"[APP] Foreground: boosting " + GetProcessName(request.foregroundPid) + L" (PID " + std::to_wstring(request.foregroundPid) + L").");
+                                    } catch (...) {
+                                    }
+                                }
+                            }
+                        }
+                    } else if (request.action == PipeAction::AudioPids) {
+                        const DWORD sessionId = request.audioSessionId;
+                        if (sessionId != 0 && IsSessionActive(sessionId)) {
+                            std::unordered_set<DWORD> nextPids;
+                            const DWORD count = std::min<DWORD>(request.audioPidCount, kMaxAudioPids);
+                            for (DWORD i = 0; i < count; ++i) {
+                                if (request.audioPids[i] != 0) nextPids.insert(request.audioPids[i]);
+                            }
+                            std::vector<DWORD> added;
+                            std::vector<DWORD> removed;
+                            {
+                                std::lock_guard guard(g_lock);
+                                auto& currentSet = g_audioPids[sessionId];
+                                for (DWORD pid : nextPids) {
+                                    if (!currentSet.contains(pid)) added.push_back(pid);
+                                }
+                                for (DWORD pid : currentSet) {
+                                    if (!nextPids.contains(pid)) removed.push_back(pid);
+                                }
+                                currentSet = std::move(nextPids);
+                            }
+                            if (g_expAudioProtection.load() && (!added.empty() || !removed.empty())) {
+                                if (g_processEvent) SetEvent(g_processEvent);
+                                if (IsLoggingEnabled()) {
+                                    try {
+                                        for (DWORD pid : added) {
+                                            Log(L"INFO", L"[EXPERIMENTAL] Audio session active: exempting " +
+                                                GetProcessName(pid) + L" (PID " + std::to_wstring(pid) + L").");
+                                        }
+                                        for (DWORD pid : removed) {
+                                            Log(L"INFO", L"[EXPERIMENTAL] Audio session ended: PID " +
+                                                std::to_wstring(pid) + L" is now eligible for throttling.");
+                                        }
                                     } catch (...) {
                                     }
                                 }
@@ -1156,6 +1315,10 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
         L", throttle_delay=" + std::to_wstring(g_config.throttleDelaySec) + L"s" +
         L", whitelist=" + std::to_wstring(g_config.exclusionCount) +
         L", cpus=" + std::to_wstring(g_logicalCpuCount) + L").");
+    Log(L"INFO", L"[EXPERIMENTAL] Initial states: timer_coalescing=" +
+        std::wstring(g_expTimerCoalescing.load() ? L"on" : L"off") +
+        L", memory_priority=" + (g_expMemoryPriority.load() ? L"on" : L"off") +
+        L", audio_protection=" + (g_expAudioProtection.load() ? L"on" : L"off") + L".");
     Log(L"INFO", L"[SYSTEM] Foreground event hook registered.");
     try {
         LaunchAgents();
@@ -1195,7 +1358,34 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
         if (g_configChanged.exchange(false)) {
             try {
                 std::vector<DWORD> restore;
-                for (const auto& item : g_managed) if (IsExcluded(item.first)) restore.push_back(item.first);
+                const bool timerOn = g_expTimerCoalescing.load();
+                const bool memOn = g_expMemoryPriority.load();
+                for (auto& [pid, mp] : g_managed) {
+                    if (IsExcluded(pid) || IsAudiblePid(pid)) {
+                        restore.push_back(pid);
+                        continue;
+                    }
+                    if ((!timerOn && mp.timerCoalesced) || (!memOn && mp.memoryPriorityApplied)) {
+                        HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, FALSE, pid);
+                        if (proc) {
+                            if (!timerOn && mp.timerCoalesced) {
+                                PROCESS_POWER_THROTTLING_STATE ts{};
+                                ts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+                                ts.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+                                ts.StateMask = 0;
+                                SetProcessInformation(proc, ProcessPowerThrottling, &ts, sizeof(ts));
+                                mp.timerCoalesced = false;
+                            }
+                            if (!memOn && mp.memoryPriorityApplied) {
+                                MEMORY_PRIORITY_INFORMATION mi{};
+                                mi.MemoryPriority = mp.originalMemoryPriority;
+                                SetProcessInformation(proc, ProcessMemoryPriority, &mi, sizeof(mi));
+                                mp.memoryPriorityApplied = false;
+                            }
+                            CloseHandle(proc);
+                        }
+                    }
+                }
                 for (DWORD pid : restore) {
                     g_serviceSamples.erase(pid);
                     Restore(pid);

@@ -256,11 +256,14 @@ bool ParseUnsignedDword(std::string_view text, DWORD& out) {
 } // namespace
 
 void ParseConfigText(std::string_view utf8Content, bool hasBattery, PowerMode& mode, DWORD& logging,
-    DWORD& startupGraceSec, DWORD& throttleDelaySec) {
+    DWORD& startupGraceSec, DWORD& throttleDelaySec, ExperimentalConfig* experimental) {
     logging = 0;
     mode = hasBattery ? PowerMode::Automatic : PowerMode::AlwaysOn;
     startupGraceSec = kDefaultStartupGraceSec;
     throttleDelaySec = kDefaultThrottleDelaySec;
+    if (experimental) {
+        *experimental = ExperimentalConfig{};
+    }
     utf8Content = StripUtf8Bom(utf8Content);
 
     size_t pos = 0;
@@ -283,6 +286,18 @@ void ParseConfigText(std::string_view utf8Content, bool hasBattery, PowerMode& m
             if (ParseUnsignedDword(line.substr(15), parsed)) {
                 throttleDelaySec = ClampTimingSeconds(parsed);
             }
+        } else if (experimental && line == "timer_coalescing=on") {
+            experimental->timerCoalescing = true;
+        } else if (experimental && line == "timer_coalescing=off") {
+            experimental->timerCoalescing = false;
+        } else if (experimental && line == "memory_priority=on") {
+            experimental->memoryPriority = true;
+        } else if (experimental && line == "memory_priority=off") {
+            experimental->memoryPriority = false;
+        } else if (experimental && line == "audio_protection=on") {
+            experimental->audioProtection = true;
+        } else if (experimental && line == "audio_protection=off") {
+            experimental->audioProtection = false;
         }
         pos = (end < utf8Content.size()) ? (end + 1) : utf8Content.size();
     }
@@ -293,7 +308,7 @@ void ParseConfigText(std::string_view utf8Content, bool hasBattery, PowerMode& m
 }
 
 std::string FormatConfigText(PowerMode mode, DWORD logging, bool hasBattery,
-    DWORD startupGraceSec, DWORD throttleDelaySec) {
+    DWORD startupGraceSec, DWORD throttleDelaySec, const ExperimentalConfig* experimental) {
     PowerMode effective = mode;
     if (!hasBattery && effective == PowerMode::Automatic) {
         effective = PowerMode::AlwaysOn;
@@ -306,6 +321,14 @@ std::string FormatConfigText(PowerMode mode, DWORD logging, bool hasBattery,
     out += std::to_string(ClampTimingSeconds(startupGraceSec));
     out += "\nthrottle_delay=";
     out += std::to_string(ClampTimingSeconds(throttleDelaySec));
+    if (experimental) {
+        out += "\ntimer_coalescing=";
+        out += (experimental->timerCoalescing ? "on" : "off");
+        out += "\nmemory_priority=";
+        out += (experimental->memoryPriority ? "on" : "off");
+        out += "\naudio_protection=";
+        out += (experimental->audioProtection ? "on" : "off");
+    }
     out += "\n";
     return out;
 }
